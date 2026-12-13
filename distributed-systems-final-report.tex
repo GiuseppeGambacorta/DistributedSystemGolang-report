@@ -154,43 +154,118 @@ Evaluating the core dimensions of distributed systems highlights which propertie
 
 \section{Design}\label{design}
 
-Work in progress.
+This chapter explains the architectural and behavioral strategies devised to meet the requirements and distributed system trade-offs established in \cref{requirements} and \cref{ds-features}. In keeping with separation of concerns, the design remains independent of concrete language libraries and vendor implementations, which are detailed in \cref{implementation}.
 
 \subsection{Architecture}\label{architecture}
 
-Work in progress.
+The system adopts a \textbf{hybrid layered and Leader--Follower replicated state machine architecture}, paired with a \textbf{decentralized peer-to-peer gossip discovery plane} and \textbf{client-side request routing}.
+
+\begin{itemize}
+    \item \textbf{Leader--Follower Consensus vs.\ Leaderless Pull Replication:} A naive decentralized alternative links peers via gossip and lets each node periodically pull missing offsets from neighbors (\emph{leaderless pull-based replication}). However, without a designated primary authority, pairs or meshes of nodes continuously re-fetch newly exposed records from one another and assign independent local offsets, generating infinite replication cycles and redundant $O(N^2)$ network traffic whenever concurrent updates occur. Adopting a \textbf{single-leader push-based consensus model} establishes an explicit asymmetric hierarchy: one elected \textbf{Leader} serializes writes, assigns canonical log offsets, and pushes entries to \textbf{Followers}, eliminating replication loops and ensuring global ordering.
+
+    \item \textbf{Per-Node Layered Separation:} Internally, each node separates responsibilities into six cooperating layers managed by a single node lifecycle orchestrator: (1) an edge single-port TCP multiplexer, (2) an authenticated and authorized RPC boundary, (3) a replicated log coordinator backed by a deterministic Finite-State Machine (FSM), (4) a segmented binary persistence engine, (5) a gossip-based peer membership module, and (6) an observability pipeline.
+\end{itemize}
 
 \subsection{Infrastructure}\label{infrastructure}
 
-Work in progress.
+The distributed infrastructure consists of $N$ symmetric \textbf{Cluster Node} instances (typically an odd number such as $N=3$ or $N=5$ to maximize fault tolerance per node cost), any number of external \textbf{Client} processes, and an offline \textbf{Certificate Authority (CA)} used prior to runtime to issue cryptographic identities. No external proxies, message brokers, or external coordination registries are required.
+
+\begin{itemize}
+    \item \textbf{Network Distribution:} Cluster nodes can be deployed either as independent processes bound to distinct local ports or as isolated containers communicating over a virtual bridge network. Each node exposes only two network endpoints: a \textbf{gossip port} dedicated to peer membership and a single \textbf{multiplexed TCP port} serving both external client RPC traffic and internal inter-node consensus streams.
+
+    \item \textbf{Naming and Two-Level Discovery:} Component discovery operates without a centralized service registry. Internally, a newly launched node requires only one or more seed gossip addresses; peer addresses and RPC endpoints (advertised as node metadata tags) then disseminate automatically across the cluster mesh. Externally, a client connects using a logical target address pointing to any seed node, invokes the cluster topology query endpoint to discover all active nodes and the current leader, and opens direct connections to those endpoints.
+\end{itemize}
 
 \subsection{Modelling}\label{modelling}
 
-Work in progress.
+The domain model captures local log persistence primitives, cluster membership entities, and authorization principals:
+
+\begin{itemize}
+    \item \textbf{Domain Entities:}
+    \begin{itemize}
+        \item \emph{Record:} The atomic, immutable log entry carrying a sequential 64-bit \texttt{Offset}, an opaque binary \texttt{Value} payload, and optional consensus metadata (\texttt{Term} and entry \texttt{Type}).
+        \item \emph{Store and Index:} Low-level storage abstractions within each segment. A \emph{Store} appends variable-length records prefixed with an 8-byte unsigned big-endian length header; an \emph{Index} stores fixed 12-byte lookup entries (4-byte relative offset plus 8-byte file byte position), enabling constant-time $O(1)$ random reads.
+        \item \emph{Segment:} Pairs one \texttt{.store} file and one \texttt{.index} file sharing an immutable \texttt{BaseOffset} and tracking \texttt{NextOffset}, rotating transparently to a new pair when configured byte thresholds are exceeded.
+        \item \emph{ClusterNode and ClusterTopology:} Represent each participating replica (\texttt{ID}, \texttt{RpcAddr}, and boolean \texttt{IsLeader}) exposed to clients during topology resolution.
+        \item \emph{Principal:} Authenticated caller identity (\texttt{root} or \texttt{reader}) extracted from transport certificates and evaluated against access control policies.
+    \end{itemize}
+
+    \item \textbf{Domain Events:} Key state transitions emit or trigger internal events: \texttt{RecordAppended} (waking idle streaming consumers), \texttt{MemberJoined}, \texttt{MemberLeftOrFailed}, \texttt{LeaderElected}, and \texttt{SnapshotPersisted}.
+
+    \item \textbf{Exchanged Messages and State Mapping:} Clients exchange typed write commands, read/topology queries, and bidirectional streams, while nodes exchange consensus replication/election RPCs and gossip digests. Persistent state maps cleanly onto each node via a \textbf{Dual-Log layout}: each node keeps an isolated \emph{User Log} containing client records alongside an internal \emph{Consensus Store} holding replicated commands, persistent term/vote metadata, and point-in-time snapshots.
+\end{itemize}
 
 \subsection{Interaction}\label{interaction}
 
-Work in progress.
+System interactions split into four coordinated communication workflows across clients and cluster nodes.
+
+\subsubsection{Client-Side Discovery and Routing}\label{interaction-routing}
+
+When a client initializes a cluster-aware session against any seed node address, its resolver component queries that node's topology endpoint to obtain the full list of cluster members and identify which node currently holds leadership. The client maintains direct subconnections to all discovered peers and inspects the requested operation before dispatch: write requests are always routed to the leader subconnection, whereas read requests are distributed across follower subconnections.
+
+\subsubsection{Quorum Write Replication}\label{interaction-write}
+
+Whenever a write request reaches the leader (after transport authentication and ACL checks), the leader wraps the append command with a 1-byte operation discriminator and submits it to the consensus layer. The leader appends the command to its internal consensus log and pushes replication messages concurrently to all known followers over mutually authenticated peer streams. Once a strict majority quorum acknowledges persisting the entry, the command becomes committed, and every node executes it deterministically through its Finite-State Machine, appending the user record to its local user log. The leader then returns the assigned offset to the waiting client.
+
+\subsubsection{Follower Reads and Real-Time Streaming}\label{interaction-read}
+
+Standard read requests bypass the consensus round-trip and query the target follower's local user log directly via its $O(1)$ index. For continuous streaming subscriptions, if a consumer catches up to the highest committed offset, the server avoids busy-polling loops by suspending the stream handler on an internal notification channel; as soon as a new record is committed, a broadcast signal wakes all waiting subscribers simultaneously.
+
+\subsubsection{Peer-to-Peer Membership Gossip}\label{interaction-gossip}
+
+In the background, nodes run a decentralized SWIM-style gossip protocol~\cite{das2002swim} to detect node arrivals, graceful departures, and silent crashes. Whenever a node observes a join or leave event, it forwards the event to its local consensus coordinator: on the active leader, this triggers dynamic voter addition or removal; on follower nodes, non-leader rejections are treated as expected behavior and logged at debug severity without raising errors.
 
 \subsection{Behaviour}\label{behaviour}
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Component Statefulness:} Storage segments, the consensus log/stable store, the Finite-State Machine, the gossip membership table, and the stream notification channel are \emph{stateful}. In contrast, transport authentication interceptors, ACL evaluators, the single-port TCP multiplexer, and the client picker's method classifier are \emph{stateless} (aside from the picker's atomic round-robin counter and cached peer list).
+
+    \item \textbf{Consensus State Machine:} Following Raft~\cite{ongaro2014raft}, each node operates in one of three states: \texttt{Follower}, \texttt{Candidate}, or \texttt{Leader}. Nodes start as followers expecting periodic heartbeats from the leader. Upon election timeout, a follower increments its logical \texttt{term}, becomes a candidate, votes for itself, and solicits votes from peers. Winning a majority promotes the candidate to leader, whereas observing any higher term immediately reverts a candidate or leader to follower.
+
+    \item \textbf{Lifecycle Pipeline and Idempotent Shutdown:} A dedicated node orchestrator initializes subsystems sequentially using a fail-fast setup pipeline (\emph{Observability} $\rightarrow$ \emph{TCP Multiplexer} $\rightarrow$ \emph{Replicated Log} $\rightarrow$ \emph{RPC Server} $\rightarrow$ \emph{WaitForLeader} when bootstrapping $\rightarrow$ \emph{Gossip Membership}) and tears them down in exact reverse order inside a mutex-guarded, idempotent shutdown routine (\emph{Leave Gossip} $\rightarrow$ \emph{GracefulStop RPC} $\rightarrow$ \emph{Close Consensus \& Storage} $\rightarrow$ \emph{Close Multiplexer} $\rightarrow$ \emph{Flush Telemetry}).
+
+    \item \textbf{Lost Wake-Up Prevention:} Streaming readers obtain a reference to the current notification channel \emph{before} attempting a local read; if a concurrent write closes that channel while the read is in flight, the subscriber immediately sees a closed channel instead of missing the notification and deadlocking.
+\end{itemize}
 
 \subsection{Data and Consistency Issues}\label{data-and-consistency-issues}
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Segmented Persistence and Indexing:} Records are stored in sequential append-only binary files rather than a relational or general-purpose database, guaranteeing predictable disk throughput without query-parsing overhead. Splitting the log into bounded segments allows old segments to be compacted or truncated cleanly once snapshotted.
+
+    \item \textbf{Dual-Log State Separation:} Decoupling the user log from Raft's internal log allows the RPC server to interact with both single-node and replicated logs through an identical interface, while clearly separating consensus commands from applied application state. User records leave consensus metadata fields zeroed, incurring zero serialization overhead under default-value omission rules.
+
+    \item \textbf{Consistency Trade-Off:} Writes provide \textbf{strong (linearizable) consistency}, as an append is acknowledged only after majority quorum replication and deterministic FSM application. Conversely, reads executed against followers prioritize throughput under \textbf{eventual consistency}: immediately after a leader acknowledges a write, a follower read may lag briefly by one replication round-trip until the follower's FSM applies the committed entry.
+\end{itemize}
 
 \subsection{Fault-Tolerance}\label{fault-tolerance}
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Replication and Quorum Sizing:} Every write is replicated to a strict majority quorum, allowing an odd-sized cluster of $N$ nodes to tolerate $\lfloor(N-1)/2\rfloor$ crashes (e.g., 1 failure for $N=3$, 2 failures for $N=5$). Even-sized clusters add replication cost without improving fault tolerance (e.g., $N=4$ still tolerates only 1 failure because quorum rises to 3).
+
+    \item \textbf{Heartbeats, Timeouts, and Unreachable Peers:} The leader sustains authority via periodic heartbeats; randomized election timeouts prevent repeated split votes during re-elections. Crucially, if a peer (including a former leader) crashes or disconnects after leaving no active leader to process its departure, the newly elected leader keeps dialing that unreachable voter rather than automatically evicting it. This intentional Raft safety rule prevents a transient network outage from triggering unsafe unilateral cluster shrinking or split-brain quorums.
+
+    \item \textbf{Snapshots, Compaction, and Idempotent Restart:} To prevent unbounded consensus log growth and accelerate recovery of lagging nodes, Raft periodically triggers a point-in-time snapshot over the user log's sequential multi-segment reader, truncates compacted Raft segments, and streams snapshots to recovering peers (\texttt{Restore}). Furthermore, because consensus expects the FSM to start empty on node restart and replays committed entries from the latest snapshot onward, each node clears its derived user log directory on startup while preserving its persistent consensus directory, guaranteeing idempotent recovery without duplicate records.
+\end{itemize}
 
 \subsection{Availability}\label{availability}
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Buffered I/O and Page-Cache Locality:} Rather than maintaining a complex external cache, writes pass through an in-memory buffered writer flushed automatically before reads, segment rotation, or shutdown, leveraging the operating system page cache for low-latency access to recent records.
+
+    \item \textbf{Client-Side Load Balancing:} Separating write and read paths allows reads to scale horizontally across all followers using an atomic, lock-free round-robin picker directly on the client, avoiding central proxy bottlenecks. If no followers are currently available (e.g., a single-node setup or degraded cluster), the picker transparently falls back to the leader so service continues uninterrupted.
+
+    \item \textbf{CAP Network Partition Behaviour:} Under the CAP theorem~\cite{gilbert2002cap}, the system explicitly chooses \textbf{CP (Consistency and Partition Tolerance)}. During a network partition, only the partition holding a strict majority of voters can elect a leader and commit new writes. Any minority partition (including an isolated former leader) cannot reach quorum and rejects write attempts with consensus/timeout errors, preserving global log integrity against split-brain divergence.
+\end{itemize}
 
 \subsection{Security}\label{security}
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Two-Way Mutual TLS Authentication:} Every networked channel---both external client-to-server RPCs and internal node-to-node consensus streams---requires mutually verified X.509 certificates signed by a private Certificate Authority. Each cluster node holds both a server certificate for accepting incoming connections and a peer client identity for authenticating outgoing consensus dials to sibling nodes.
+
+    \item \textbf{Role-Based Authorization (ACL):} Transport-layer authentication interceptors extract the verified client Common Name (\texttt{CN}) from the TLS peer state and attach it to the request context. Server RPC handlers enforce a default-deny ACL policy mapping \texttt{root} to both \texttt{produce} and \texttt{consume}, and \texttt{reader} strictly to \texttt{consume}.
+
+    \item \textbf{Transport Encryption and Pre-TLS Multiplexing:} All payload and consensus traffic is encrypted in transit using TLS~1.2+~\cite{rfc8446}. Serving both RPC and consensus traffic over one TCP port introduces a subtle challenge: both protocols initiate TLS with identical \texttt{ClientHello} (\texttt{0x16}) bytes, yet the RPC server must own its TLS handshake to inspect client certificates for ACL enforcement. Following RFC~7983~\cite{rfc7983} (which reserves initial bytes $0\text{--}19$ for protocol multiplexing), internal peer consensus dials transmit a single unencrypted magic byte (\texttt{0x01}) before upgrading the socket to mTLS, enabling clean pre-TLS demultiplexing without weakening transport security.
+\end{itemize}
 
 \section{Implementation}\label{implementation}
 
