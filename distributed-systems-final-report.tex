@@ -1,11 +1,22 @@
 \documentclass{scrartcl}
 \usepackage[utf8]{inputenc}
 \usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{listings}
 \usepackage{hyperref}
 \usepackage{url}
 \usepackage{natbib}
 \usepackage{graphicx}
 \usepackage{cleveref} % this must be the last package to be loaded
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    backgroundcolor=\color{gray!6},
+    rulecolor=\color{gray!40},
+    columns=flexible
+}
 
 \newcommand{\emailaddr}[1]{\href{mailto:#1}{\texttt{#1}}}
 
@@ -269,9 +280,37 @@ In the background, nodes run a decentralized SWIM-style gossip protocol~\cite{da
 
 \section{Implementation}\label{implementation}
 
+This section documents the concrete implementation and technological choices of the system, following the incremental progression from local disk persistence up to distributed consensus, client-side routing, and containerization.
+
+\subsection{Local Segmented Commit Log (\texttt{log/})}\label{impl-log}
+
 Work in progress.
 
-\subsection{Technological details}\label{technological-details}
+\subsection{Protocol Buffers and gRPC Service (\texttt{api/v1/} and \texttt{grpc/})}\label{impl-grpc}
+
+Work in progress.
+
+\subsection{Security: Private CA, mTLS, and Casbin ACL (\texttt{security/})}\label{impl-security}
+
+Work in progress.
+
+\subsection{Observability: Structured Logs, Metrics, and Traces (\texttt{observability/})}\label{impl-observability}
+
+Work in progress.
+
+\subsection{Service Discovery and Node Lifecycle (\texttt{discovery/} and \texttt{nodemanager/})}\label{impl-discovery}
+
+Work in progress.
+
+\subsection{Raft Consensus and Port Multiplexing (\texttt{log/distributed.go})}\label{impl-raft}
+
+Work in progress.
+
+\subsection{Client-Side Discovery and Load Balancing (\texttt{loadbalance/})}\label{impl-loadbalance}
+
+Work in progress.
+
+\subsection{Interactive CLI and Headless Mode (\texttt{cli/} and \texttt{main.go})}\label{impl-cli}
 
 Work in progress.
 
