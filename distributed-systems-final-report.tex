@@ -1,5 +1,6 @@
 \documentclass{scrartcl}
 \usepackage[utf8]{inputenc}
+\usepackage{amsmath}
 \usepackage{hyperref}
 \usepackage{url}
 \usepackage{natbib}
@@ -41,7 +42,31 @@ After using these tools, the author reviewed, tested, and edited all code and re
 
 \section{Concept}\label{concept}
 
-Work in progress.
+This project consists of a distributed backend service implementing a fault-tolerant, replicated \textbf{commit log}, accompanied by an interactive Command-Line Interface (CLI) client and a headless execution mode for containerized deployments. A commit log (or Write-Ahead Log) is an ordered, immutable, append-only sequence of records addressed by monotonically increasing integer offsets---the foundational abstraction behind distributed event-streaming platforms such as Apache Kafka~\cite{kreps2011kafka} and replicated storage systems.
+
+\begin{itemize}
+    \item \textbf{Intended Users:} The system targets developers, system operators, and upstream backend services that need durable, totally ordered event storage with reliable replication and real-time consumption.
+
+    \item \textbf{Use Case:} Producers continuously append binary payloads (such as application events, telemetry records, or transaction entries) to the log and receive a unique sequential offset confirming durability. Consumers retrieve historical records by offset or subscribe to a live stream to receive new entries in real time as they are committed across the cluster.
+
+    \item \textbf{Interactions:} Human operators interact through a menu-driven terminal CLI (supporting both single request--reply operations and continuous streaming sessions), while programmatic clients invoke the service over networked RPC channels. Behind the scenes, cluster nodes continuously exchange background messages to maintain cluster membership, elect a leader, monitor health via heartbeats, and replicate log entries.
+
+    \item \textbf{Roles:} The system separates principals into distinct operational roles:
+    \begin{itemize}
+        \item \emph{Producer/Admin clients (\texttt{root}):} authorized to append new records, read existing entries, and query cluster topology.
+        \item \emph{Read-only clients (\texttt{reader}):} restricted exclusively to consuming records and subscribing to live streams.
+        \item \emph{Cluster Nodes (Leader and Followers):} symmetric backend instances that coordinate dynamically; one elected \textbf{Leader} serializes and replicates all writes, while \textbf{Followers} maintain replicas and serve read traffic.
+    \end{itemize}
+
+    \item \textbf{Data:} Each node persistently stores two categories of data on its local disk: the user-facing append-only commit log (serialized records and offset indexes) and internal coordination state (consensus log entries, election metadata, and compacted snapshots) required to guarantee consistency across restarts.
+
+    \item \textbf{Why Distribution Is Needed:} A single-node commit log represents a single point of failure and an inherent throughput bottleneck. Distribution is required for three core reasons:
+    \begin{enumerate}
+        \item \emph{Fault Tolerance:} Replicating committed records across a quorum of $N$ independent nodes eliminates single points of failure and allows the cluster to survive $\lfloor(N-1)/2\rfloor$ simultaneous node crashes without data loss.
+        \item \emph{Read Scalability:} Separating the single write coordinator (Leader) from multiple read replicas (Followers) enables horizontal scaling of read-heavy workloads without saturating the leader.
+        \item \emph{Operational Continuity and Failover Transparency:} When a leader node crashes or is taken offline for maintenance, the remaining nodes automatically elect a new leader and clients transparently discover the updated topology without manual reconfiguration.
+    \end{enumerate}
+\end{itemize}
 
 \section{Requirements Elicitation and Analysis}\label{requirements}
 
