@@ -316,15 +316,55 @@ Work in progress.
 
 \section{Validation}\label{validation}
 
-Work in progress.
+System correctness and fault tolerance were validated through a two-tier strategy combining automated Go unit and integration tests (executed with the Go race detector enabled) with manual end-to-end acceptance and fault-injection scenarios across real multi-container deployments.
 
 \subsection{Automatic Testing}\label{automatic-testing}
 
-Work in progress.
+Automated tests rely exclusively on Go's standard \texttt{testing} package with zero third-party assertion frameworks, using \texttt{t.TempDir()}, \texttt{t.Cleanup()}, and ephemeral loopback TCP listeners (\texttt{127.0.0.1:0}) to remain deterministic and isolated. All suites run under the Go race detector via a single \texttt{Makefile} target:
+
+\begin{lstlisting}[language=bash]
+make test   # runs: go test -race ./...
+\end{lstlisting}
+
+In addition to runtime tests, every package passes static verification (\texttt{go build ./...} and \texttt{go vet ./...}), compile-time interface assertions (\texttt{var \_ Interface = (*Impl)(nil)}), and cryptographic verification of the generated X.509 PKI chain (\texttt{openssl verify}).
+
+\paragraph{Unit Testing}
+
+\begin{itemize}
+    \item \textbf{Local Segmented Storage (\texttt{log/log\_test.go}):} Covers Functional Requirement~1 and Non-Functional Requirement~4 from \cref{requirements}. Five unit tests validate core storage invariants and corner cases: \texttt{TestLogAppendRead} checks sequential offset assignment and byte-exact recovery; \texttt{TestLogOutOfRangeErr} verifies that reading beyond the log returns a typed \texttt{ErrOffsetOutOfRange}; \texttt{TestLogInitExisting} closes and reopens a populated log from disk, verifying index recovery (\texttt{LowestOffset} and \texttt{HighestOffset}); \texttt{TestLogSegmentRotationAndTruncate} forces multiple segment rollovers under a 32-byte limit, truncates older segments, and confirms deleted offsets fail while newer ones stay readable; and \texttt{TestLogReader} verifies multi-segment sequential streaming via \texttt{Reader()}.
+
+    \item \textbf{RBAC Authorization (\texttt{security/authorizer\_test.go}):} Covers Functional Requirement~5. \texttt{TestAuthorizerRBAC} uses Go's idiomatic table-driven pattern (\texttt{[]struct\{...\}}) to verify Casbin enforcement against the configured policy files: \texttt{root} is granted both \texttt{produce} and \texttt{consume}, \texttt{reader} is allowed \texttt{consume} but denied \texttt{produce} with gRPC \texttt{codes.PermissionDenied}, and unknown subjects fail closed under default-deny.
+
+    \item \textbf{Client-Side Load-Balancing Picker (\texttt{loadbalance/loadbalance\_test.go}):} Covers Functional Requirement~4 and Non-Functional Requirement~3. \texttt{TestPickerNoSubConnAvailable} ensures the picker returns \texttt{ErrNoSubConnAvailable} before server discovery completes; \texttt{TestPickerProducesToLeader} confirms all consecutive write RPCs route exclusively to the leader subconnection; and \texttt{TestPickerConsumesFromFollowersRoundRobin} verifies exact balanced round-robin distribution across follower subconnections without ever targeting the leader.
+\end{itemize}
+
+\paragraph{Integration Testing}
+
+\begin{itemize}
+    \item \textbf{Multi-Node Raft Consensus Cluster (\texttt{log/distributed\_test.go}):} Covers Functional Requirements~2--3 and Non-Functional Requirements~1--2. \texttt{TestDistributedLogMultipleNodes} spins up a live 3-node Raft cluster (\texttt{node-0}, \texttt{node-1}, \texttt{node-2}) on ephemeral ports with shortened election timeouts, bootstraps \texttt{node-0}, dynamically joins \texttt{node-1} and \texttt{node-2} via \texttt{Join()}, and asserts that \texttt{GetServers()} reports all three servers with a single leader. It then appends records to the leader, waits for quorum replication across all three nodes, removes \texttt{node-1} via \texttt{Leave()}, and verifies that subsequent writes replicate to \texttt{node-2} while \texttt{node-1} stops receiving new entries.
+
+    \item \textbf{gRPC Topology Resolution (\texttt{loadbalance/loadbalance\_test.go}):} Covers Functional Requirement~4. \texttt{TestResolver} starts a live gRPC server exposing \texttt{GetServers()} over loopback TCP, invokes \texttt{Resolver.Build()} and \texttt{ResolveNow()}, and asserts that the client connection state updates with all server addresses carrying accurate \texttt{is\_leader} attributes.
+\end{itemize}
+
+All 11 automated tests pass under \texttt{go test -race -v ./...} with zero data races detected.
 
 \subsection{Acceptance test}\label{acceptance-test}
 
-Work in progress.
+While storage invariants, Casbin policies, client routing, and Raft replication are covered automatically, end-to-end usability, live container orchestration, and interactive fault-injection scenarios were validated manually in both a 4-terminal local setup (\texttt{go run .}) and the Docker Compose cluster (\cref{deploy-docker}).
+
+\paragraph{What Was Tested Manually}
+
+\begin{enumerate}
+    \item \textbf{Cluster Bootstrap and Topology Discovery:} Launched \texttt{node-1} (bootstrap), \texttt{node-2}, and \texttt{node-3}; observed Serf gossip \texttt{EventMemberJoin}, Raft leader election on \texttt{node-1}, single-port \texttt{cmux} demultiplexing, and accurate \texttt{GetServers} output inside \texttt{docker compose run --rm client}.
+    \item \textbf{Client Routing and Follower Write Rejection:} Connected the client to a follower seed address (\texttt{node-2:8081}) using \texttt{proglog:///} mode and verified transparent \texttt{Produce} routing to the leader plus round-robin \texttt{Consume} across followers; also switched to direct mode on \texttt{127.0.0.1:8081} to confirm direct writes to followers fail with \texttt{node is not the leader}.
+    \item \textbf{Real-Time Streaming:} Opened \texttt{ConsumeStream} from offset~0 while appending records via \texttt{ProduceStream}, verifying immediate push delivery without polling.
+    \item \textbf{Leader Crash, Failover, and Restart Catch-Up:} Stopped the leader (\texttt{docker compose stop node-1}) mid-session, observed automatic re-election (~1s) between \texttt{node-2} and \texttt{node-3}, appended new offsets under 2/3 quorum, and restarted \texttt{node-1} (\texttt{docker compose start node-1}). Notably, manual fault-injection testing directly exposed two real concurrency/recovery bugs---duplicate FSM replay entries upon restart and a bootstrap-vs-Serf startup race---both of which were fixed and re-verified under the same manual test scenario.
+    \item \textbf{Security Rejections and Observability Verification:} Verified \texttt{PermissionDenied} when a \texttt{reader} client attempted \texttt{Produce}, verified TLS handshake rejection for \texttt{no-client-cert} and \texttt{insecure} profiles, and inspected generated JSON outputs in \texttt{server.log}, \texttt{metrics.log}, and \texttt{traces.log}.
+\end{enumerate}
+
+\paragraph{Why These Tests Were Manual}
+
+Evaluating the interactive terminal UI ergonomics (\texttt{charmbracelet/huh}), error-message clarity, real-time streaming responsiveness, and operator-driven container lifecycle actions (\texttt{docker compose stop}/\texttt{start} with persistent volumes across network bridges) relies on human observation in a production-like environment and complements the automated Go test suite cleanly.
 
 \section{Deployment}\label{deployment}
 
