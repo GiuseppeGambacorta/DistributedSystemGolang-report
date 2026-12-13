@@ -328,11 +328,128 @@ Work in progress.
 
 \section{Deployment}\label{deployment}
 
-Work in progress.
+This section explains how to provision the required tooling, build the system from scratch, configure runtime environment variables, and run the cluster either natively or via Docker Compose.
+
+\subsection{Prerequisites and Environment Setup}\label{deploy-prerequisites}
+
+\begin{itemize}
+    \item \textbf{Go:} Required to compile the codebase locally and run the interactive CLI (\texttt{go run .}).
+    \item \textbf{Make and CFSSL (\texttt{cfssl}, \texttt{cfssljson}):} Required to execute the \texttt{Makefile} certificate-generation target (\texttt{make gencert}) and initialize the local PKI.
+    \item \textbf{Protocol Buffers (\texttt{protoc}, \texttt{protoc-gen-go}, \texttt{protoc-gen-go-grpc}):} Optional; only needed when modifying \texttt{api/v1/log.proto} and regenerating Go stubs (\texttt{make compile}).
+    \item \textbf{Docker Engine and Docker Compose (v2):} Required for containerized multi-node deployment (\texttt{docker compose up}).
+\end{itemize}
+
+\subsection{Installation and Build from Scratch}\label{deploy-build}
+
+\begin{enumerate}
+    \item Clone the source repository and generate the private Certificate Authority, server certificate, and client certificates (\texttt{root} and \texttt{reader}):
+
+\begin{lstlisting}[language=bash]
+git clone https://github.com/GiuseppeGambacorta/GolangDistributedSystem.git
+cd GolangDistributedSystem
+make gencert
+\end{lstlisting}
+
+    \textbf{Expected outcome:} Eight \texttt{.pem} files (\texttt{ca}, \texttt{server}, \texttt{root-client}, and \texttt{reader-client} public certificates and private keys) are written to \texttt{security/certs/}, with Subject Alternative Names covering \texttt{localhost}, \texttt{127.0.0.1}, \texttt{node-1}, \texttt{node-2}, and \texttt{node-3}.
+
+    \item (Optional) Recompile the Protocol Buffers definitions and verify the local Go build:
+
+\begin{lstlisting}[language=bash]
+make compile
+go build ./...
+\end{lstlisting}
+
+    \textbf{Expected outcome:} Clean compilation with exit code 0 and zero compiler errors.
+\end{enumerate}
+
+\subsection{Environment Variables and Headless Mode}\label{deploy-env}
+
+The single application binary (\texttt{main.go}) supports two execution modes automatically: if \texttt{NODE\_NAME} is unset, it launches the interactive terminal UI (\texttt{cli.Run()}); if \texttt{NODE\_NAME} is set, it launches a headless cluster node (\texttt{cli.RunNodeFromEnv()}). The supported environment variables are:
+
+\begin{itemize}
+    \item \texttt{NODE\_NAME} \emph{(required in headless mode)}: Unique node identifier in Serf and Raft (e.g., \texttt{node-1}).
+    \item \texttt{BIND\_ADDR} \emph{(default \texttt{127.0.0.1:8400})}: Gossip bind address and port (e.g., \texttt{node-1:8400} inside Docker).
+    \item \texttt{RPC\_PORT} \emph{(default \texttt{8080})}: Shared TCP port multiplexed via \texttt{cmux} for both gRPC and Raft traffic.
+    \item \texttt{START\_JOIN\_ADDRS} \emph{(default empty)}: Comma-separated gossip seed addresses to join at startup.
+    \item \texttt{BOOTSTRAP} \emph{(default \texttt{false})}: Set to \texttt{true} only on the initial node bootstrapping a new Raft cluster.
+    \item \texttt{DATA\_DIR} \emph{(default \texttt{data/<NODE\_NAME>})}: Base directory storing \texttt{log/} and \texttt{raft/}.
+    \item \texttt{OBSERVABILITY\_DIR} \emph{(default \texttt{observability/output/<NODE\_NAME>})}: Output directory for \texttt{server.log}, \texttt{metrics.log}, and \texttt{traces.log}.
+    \item \texttt{CERTS\_DIR} \emph{(default \texttt{security/certs})}: Override path for X.509 \texttt{.pem} certificates.
+    \item \texttt{SECURITY\_CONFIG\_DIR} \emph{(default \texttt{security/config})}: Override path for Casbin ACL model and policy CSV files.
+\end{itemize}
+
+\subsection{Containerization and Docker Compose Engineering}\label{deploy-docker}
+
+\begin{itemize}
+    \item \textbf{Multi-Stage \texttt{Dockerfile}:} Stage~1 compiles a statically linked binary (\texttt{CGO\_ENABLED=0}) inside an Alpine-based Go builder image, caching \texttt{go.mod} and \texttt{go.sum} downloads separately from source files. Stage~2 copies only the compiled \texttt{/usr/local/bin/proglog} binary into a minimal \texttt{alpine:3.21} base image, minimizing container size and attack surface. A \texttt{.dockerignore} file excludes \texttt{.git}, \texttt{data/}, \texttt{observability/output/}, \texttt{security/certs/}, and documentation files from the build context.
+
+    \item \textbf{Cluster Orchestration (\texttt{docker-compose.yml}):} Defines three node services (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}) attached to an isolated Docker bridge network:
+    \begin{itemize}
+        \item \texttt{node-1} starts with \texttt{BOOTSTRAP=true} on \texttt{node-1:8400} (gossip) and port \texttt{8080} (multiplexed gRPC/Raft).
+        \item \texttt{node-2} (\texttt{:8081}/\texttt{:8401}) and \texttt{node-3} (\texttt{:8082}/\texttt{:8402}) declare \texttt{depends\_on: [node-1]}, \texttt{START\_JOIN\_ADDRS=node-1:8400}, \texttt{BOOTSTRAP=false}, and \texttt{restart: on-failure} so that if a follower joins while \texttt{node-1} is still completing its $\sim$1-second bootstrap election, Docker restarts it cleanly.
+        \item Each node mounts \texttt{./security/certs} and \texttt{./security/config} read-only (\texttt{:ro}), persists its Raft and commit log directories in an isolated named volume (\texttt{node1-data}, \texttt{node2-data}, \texttt{node3-data}), and writes telemetry logs to \texttt{./observability/output/} on the host.
+        \item An interactive \texttt{client} service is defined under \texttt{profiles: ["tools"]} with \texttt{stdin\_open: true} and \texttt{tty: true}: it stays dormant during \texttt{docker compose up}, and can be launched on demand inside the Docker network to resolve internal container hostnames (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}).
+    \end{itemize}
+\end{itemize}
 
 \section{User Guide}\label{user-guide}
 
-Work in progress.
+The system can be operated either natively across local terminals using the interactive menu-driven CLI (\texttt{go run .}) or against the containerized 3-node cluster via Docker Compose.
+
+\subsection{Operating Locally with the Interactive CLI}\label{guide-cli}
+
+\begin{enumerate}
+    \item \textbf{Start a local 3-node cluster (3 terminals):} Run \texttt{go run .} in three separate terminals. In each terminal, select \emph{Avvia Nodo Cluster (NodeManager: Raft + cmux + gRPC + Serf)} and choose presets \texttt{node-1} (Bootstrap Leader on \texttt{:8080} / Serf \texttt{:8400}), \texttt{node-2} (\texttt{:8081} / \texttt{:8401}), and \texttt{node-3} (\texttt{:8082} / \texttt{:8402})---or \emph{Personalizzata...} for custom values.
+
+    \textbf{Expected outcome:} Each node prints a startup banner reporting its multiplexed gRPC+Raft address, gossip bind address, data/observability directories, and known Serf members, then runs cleanly until \texttt{Ctrl+C} triggers shutdown. (A standalone single-node gRPC server without Raft/Serf is also selectable from the main menu.)
+
+    \item \textbf{Connect the interactive client (4th terminal):} Run \texttt{go run .}, select \emph{Avvia Client interattivo}, and configure:
+    \begin{itemize}
+        \item \emph{Connection mode:} Choose \emph{Cluster automatico (\texttt{proglog:///})} for dynamic discovery and Leader/Follower routing, or \emph{Nodo singolo diretto} to target one specific node directly (e.g., to verify follower write rejections).
+        \item \emph{Target address:} Enter any cluster node address (e.g., \texttt{127.0.0.1:8081}, even a follower).
+        \item \emph{Security profile:} Select \texttt{root} (mTLS read/write), \texttt{reader} (mTLS read-only), \texttt{no-client-cert} (1-way TLS testing mTLS rejection), or \texttt{insecure} (plaintext testing TLS rejection).
+    \end{itemize}
+
+    \item \textbf{Execute operations:} From the client operations menu:
+    \begin{itemize}
+        \item \texttt{GetServers}: lists all Raft cluster members with ID, RPC address, and \texttt{LEADER}/\texttt{Follower} role.
+        \item \texttt{Produce}: appends a message; routed automatically to the leader in cluster mode and prints \texttt{[OK] Scritto con successo -> offset=0}.
+        \item \texttt{Consume}: reads a record by offset; routed round-robin across followers and prints \texttt{[OK] Letto -> offset=0 | value="..."}.
+        \item \texttt{ProduceStream} / \texttt{ConsumeStream}: opens continuous interactive write or real-time read streams (exit via \texttt{exit} or \texttt{Ctrl+C}).
+        \item \emph{Cambia utente / indirizzo}: switches security profile or target address without restarting the client.
+    \end{itemize}
+\end{enumerate}
+
+\subsection{Operating the Containerized Cluster (Docker Compose)}\label{guide-docker}
+
+\begin{enumerate}
+    \item \textbf{Start the 3-node cluster:}
+
+\begin{lstlisting}[language=bash]
+docker compose up --build -d
+\end{lstlisting}
+
+    \textbf{Expected outcome:} Docker builds the multi-stage image and starts \texttt{proglog-node-1}, \texttt{proglog-node-2}, and \texttt{proglog-node-3} in the background. Inspecting \texttt{docker compose logs -f node-1} confirms leader election (\texttt{entering leader state}) and peer replication initialization.
+
+    \item \textbf{Launch the interactive client inside the Docker network:}
+
+\begin{lstlisting}[language=bash]
+docker compose run --rm client
+\end{lstlisting}
+
+    The \texttt{--rm} flag removes the ephemeral client container automatically upon exit. Running inside the Docker network allows the client to resolve internal DNS names (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}), whereas a host-side \texttt{go run .} client can only use direct mode against \texttt{127.0.0.1:8080--8082}. Choose \emph{Avvia Client interattivo} $\rightarrow$ \emph{Cluster automatico (\texttt{proglog:///})} $\rightarrow$ \texttt{node-2:8081} $\rightarrow$ \texttt{root}, then test \texttt{GetServers}, \texttt{Produce}, and \texttt{Consume}.
+
+    \item \textbf{Simulate leader crash and automatic recovery:}
+
+\begin{lstlisting}[language=bash]
+docker compose stop node-1
+docker compose logs -f node-2
+\end{lstlisting}
+
+    \textbf{Expected outcome:} Within $\sim$1~second, one of the two surviving followers (\texttt{node-2} or \texttt{node-3}) wins election and assumes leadership; new writes commit with 2/3 quorum. Restarting \texttt{node-1} with \texttt{docker compose start node-1} rejoins it as a follower that automatically catches up on missed records without duplicates.
+
+    \item \textbf{Inspect observability outputs and tear down:} Host-mounted logs, metrics, and traces are accessible under \texttt{observability/output/node-\{1,2,3\}/}. Stop the cluster with \texttt{docker compose down} (adding \texttt{-v} wipes persistent Raft and commit log volumes).
+\end{enumerate}
 
 \section{Self-evaluation}\label{self-evaluation}
 
