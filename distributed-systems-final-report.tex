@@ -24,14 +24,20 @@
 \maketitle
 
 \begin{abstract}
-    Distributed commit logs underpin modern event-driven and fault-tolerant architectures by providing an ordered, durable, append-only record of state changes. Relying on a single server introduces a single point of failure, limits read scalability, and prevents automated recovery when nodes fail. This report documents the design, implementation, and containerized deployment of a replicated distributed commit log built in Go~1.27, inspired by Apache Kafka and the system architecture presented in~\cite{jeffery2021distributed}. Each node manages a segmented binary log exposed via Protocol Buffers and gRPC (unary and streaming RPCs), discovers cluster peers via decentralized gossip membership, and coordinates leader election and quorum replication via Raft consensus. Client and inter-node consensus connections share a single TCP port through pre-TLS connection multiplexing, while transport and application security are enforced through a private Certificate Authority, mutual TLS, and role-based access control. On the client side, a custom gRPC resolver and load-balancing picker automatically route writes to the Raft leader and balance reads across followers without an intermediate proxy. Structured JSON logging, OpenTelemetry traces and metrics, an interactive CLI, and a Docker Compose setup complete the system. Source code is available at \url{https://github.com/GiuseppeGambacorta/GolangDistributedSystem}.
+    This report presents the design, implementation, and validation of a fault-tolerant, replicated distributed commit log written in Go. The project takes inspiration from Travis Jeffery's book \emph{Distributed Services with Go: Your Guide to Reliable, Scalable, and Maintainable Systems}~\cite{jeffery2021distributed}, as well as the foundational principles of distributed storage, fault tolerance, replication, and consistency introduced by Prof.~Robert Morris in MIT's 6.824 \emph{Distributed Systems} Lecture~3 (GFS: Google File System)~\cite{morris2020mit6824}.
+
+    Following an incremental progression modeled on the book, the system is built layer by layer: (1) an append-only segmented binary log on disk; (2) typed unary and streaming RPC APIs via Protocol Buffers and gRPC; (3) end-to-end security with a private Certificate Authority, mutual TLS (mTLS), and role-based access control (ACL); (4) observability through structured JSON logging, traces, and metrics; (5) decentralized server-to-server service discovery via gossip and a unified node lifecycle manager; (6) leader election, quorum log replication, and snapshotting via Raft consensus multiplexed with gRPC on a single TCP port; (7) client-side discovery and load balancing routing writes to the leader and reads across followers; and (8) an interactive CLI paired with containerized deployment via Docker Compose.
+
+    Prioritizing Consistency and Partition Tolerance (CP), the cluster preserves durability and supports automatic leader failover without external brokers or proxies. Source code: \url{https://github.com/GiuseppeGambacorta/GolangDistributedSystem}.
 \end{abstract}
+
+\newpage
 
 \section*{Disclaimer}
 
-During the preparation of this work, the author used Large Language Model (LLM) tools (specifically Google Antigravity / Gemini) as an interactive assistant for learning distributed systems concepts, reviewing code, debugging, structuring documentation, and drafting \LaTeX{} text.
+During the preparation of this work, the author used Large Language Model (LLM) tools (specifically Google Antigravity / Gemini) as an interactive assistant to learn distributed systems concepts, modernize deprecated 2021 APIs and libraries from the reference book~\cite{jeffery2021distributed} to current Go practices, review and debug code, organize technical documentation, and draft \LaTeX{} text.
 
-After using these tools, the author reviewed, tested, and edited the content as needed and takes full responsibility for the content of the final report and software artifact.
+After using these tools, the author reviewed, tested, and edited all code and report content as needed and takes full responsibility for the content of the final report and software artifact.
 
 \section{Concept}\label{concept}
 
