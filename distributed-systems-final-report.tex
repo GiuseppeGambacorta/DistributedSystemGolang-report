@@ -70,11 +70,87 @@ This project consists of a distributed backend service implementing a fault-tole
 
 \section{Requirements Elicitation and Analysis}\label{requirements}
 
-Work in progress.
+This section defines the domain terminology, the functional and non-functional requirements of the system along with their acceptance criteria, the implementation constraints, and the relevant distributed systems features.
+
+\paragraph{Domain Glossary}
+
+\begin{description}
+    \item[Commit Log] An append-only, totally ordered sequence of binary records persisted to disk.
+    \item[Offset] A zero-based monotonically increasing 64-bit unsigned integer uniquely identifying a record's position in the log.
+    \item[Segment] A bounded pair of files storing records and their byte-offset index, rotated automatically when size limits are reached.
+    \item[Term] A monotonically increasing logical clock used by consensus nodes to order leader elections and detect stale leaders.
+    \item[Quorum] A strict majority of voting nodes ($\lfloor N/2 \rfloor + 1$) required to elect a leader or commit a write.
+    \item[Finite-State Machine (FSM)] Deterministic state component executed identically on every node once a consensus entry is committed.
+    \item[mTLS (Mutual TLS)] Two-way cryptographic authentication where both communicating endpoints verify each other's X.509 certificates signed by a shared Certificate Authority.
+    \item[ACL (Access Control List)] Set of authorization rules mapping authenticated identities to permitted actions.
+    \item[Gossip] Decentralized peer-to-peer protocol for disseminating cluster membership and detecting failed nodes without a central registry.
+\end{description}
+
+\paragraph{Functional Requirements}
+
+\begin{enumerate}
+    \item \textbf{Durable Record Append and Retrieval:} The system must allow authorized clients to append arbitrary binary records to the log and retrieve any persisted record by its offset. \textbf{Acceptance criterion:} Writing a record returns a monotonically increasing offset; reading that offset returns the exact original bytes, while requesting a non-existent offset returns a structured out-of-range error.
+
+    \item \textbf{Decentralized Cluster Discovery:} Cluster nodes must automatically discover joining peers and detect leaving or failed nodes without relying on an external service registry. \textbf{Acceptance criterion:} Starting a new node with the address of an existing cluster member propagates membership across the cluster; gracefully shutting down a node notifies peers of its departure.
+
+    \item \textbf{Leader Election and Quorum Replication:} The cluster must elect a single authoritative leader responsible for accepting writes and replicating every record to a majority of nodes before acknowledging success. \textbf{Acceptance criterion:} A record written to the leader becomes readable on follower replicas, while a direct write request sent to a follower is rejected.
+
+    \item \textbf{Cluster Topology Inspection and Client-Side Routing:} Clients must be able to query cluster topology from any node and automatically direct writes to the leader while distributing reads across followers. \textbf{Acceptance criterion:} Connecting a client to a follower seed address still routes write operations to the current leader and balances read operations across follower nodes.
+
+    \item \textbf{Authentication and Role-Based Authorization:} All client-to-server and node-to-node communications must be mutually authenticated, and operations must be authorized according to user roles (\texttt{root} for read/write, \texttt{reader} for read-only). \textbf{Acceptance criterion:} Connections lacking a valid CA-signed certificate fail at the handshake; a \texttt{reader} client succeeds on read operations but is rejected with a permission-denied error when attempting to write.
+
+    \item \textbf{Observability:} Each node must record structured operational logs, metrics, and request traces to enable auditing and debugging of distributed behavior. \textbf{Acceptance criterion:} Processing client requests generates structured log, trace, and metric records containing method name, authenticated subject, and request latency.
+
+    \item \textbf{User Interaction Interface:} The system must provide a straightforward interface allowing users and operators to start nodes, connect to the cluster, and perform read, write, and topology-inspection operations. \textbf{Acceptance criterion:} An operator can launch a cluster and execute read/write operations without manually crafting raw network payloads.
+\end{enumerate}
+
+\paragraph{Non-Functional Requirements}
+
+\begin{enumerate}
+    \item \textbf{Strong Consistency on Writes (CP part of CAP~\cite{gilbert2002cap}):} The system must prioritize Consistency and Partition Tolerance over availability during network partitions or minority-quorum failures. No acknowledged write may be lost or diverge across surviving nodes. \textbf{Acceptance criterion:} In a 3-node cluster, stopping one node still allows writes to commit consistently on the surviving majority (2/3), whereas an isolated minority node refuses writes.
+
+    \item \textbf{Fault Tolerance and Idempotent Recovery:} A cluster of $N$ nodes must tolerate up to $\lfloor(N-1)/2\rfloor$ simultaneous node failures, and restarted nodes must synchronize missed entries without duplicating previously stored records. \textbf{Acceptance criterion:} Stopping the leader triggers automatic election of a new leader among the remaining nodes; restarting the stopped node brings its log into exact alignment with the cluster with zero duplicate offsets.
+
+    \item \textbf{Read Scalability and Zero-Hop Client Routing:} Read traffic should be load-balanced across follower replicas directly from the client without introducing an intermediate proxy bottleneck. \textbf{Acceptance criterion:} Consecutive read requests from a cluster-aware client are served directly by distinct follower nodes in round-robin order.
+
+    \item \textbf{Concurrency and Storage Efficiency:} The node must safely handle concurrent reads, writes, and background consensus traffic while guaranteeing constant-time $O(1)$ record lookup by offset. \textbf{Acceptance criterion:} Concurrent client and peer operations execute without data corruption or race conditions, and offset reads locate record byte positions directly via the fixed-width index.
+
+    \item \textbf{Resource Safety and Clean Shutdown:} Multi-resource startup failures and concurrent shutdown signals must not leak file descriptors or leave storage buffers unflushed. \textbf{Acceptance criterion:} Sending an interrupt or termination signal shuts down membership, RPC serving, consensus, and storage files cleanly and idempotently.
+\end{enumerate}
+
+\paragraph{Implementation Requirements}
+
+\begin{enumerate}
+    \item \textbf{Programming Language:} The system must be developed in Go, chosen for its lightweight concurrency primitives (goroutines and channels), strong networking and cryptography standard library, and mature distributed-systems ecosystem. \textbf{Acceptance criterion:} The entire codebase compiles cleanly with standard Go tooling without errors or static-analysis warnings.
+
+    \item \textbf{Typed RPC Communication:} Client-server communication must use Protocol Buffers and gRPC to enforce strongly typed schemas and compact binary framing over HTTP/2. \textbf{Acceptance criterion:} Service interfaces and messages are generated reproducibly from \texttt{.proto} definitions.
+
+    \item \textbf{Containerized Local Deployment:} The system must be runnable as an isolated multi-node cluster on a single host using Docker and Docker Compose. \textbf{Acceptance criterion:} A single Compose command builds the image and starts a working multi-node cluster with persistent per-node storage volumes.
+\end{enumerate}
 
 \subsection{Relevant Distributed System Features}\label{ds-features}
 
-Work in progress.
+Evaluating the core dimensions of distributed systems highlights which properties are central to this project and which represent explicit design trade-offs:
+
+\begin{itemize}
+    \item \textbf{Fault Tolerance and Dependability:} \emph{Primary driver.} Eliminating single points of failure and preventing loss or corruption of committed records are core goals; quorum replication handles node crashes and automatic leader re-election restores service within seconds.
+
+    \item \textbf{Security and Trust:} \emph{Primary driver.} Because both client records and internal consensus commands traverse the network, mutual TLS authentication and role-based access control are enforced end to end.
+
+    \item \textbf{Transparency:} \emph{High relevance (location and failure transparency).} Client-side discovery and routing hide which physical node is currently leader and which follower handles a read, masking leader failover from callers. Replication transparency is partial for follower reads, which observe eventual consistency.
+
+    \item \textbf{Scalability:} \emph{Partially addressed.} Read throughput scales horizontally across follower replicas via client-side round-robin balancing; write throughput remains bounded by a single consensus leader.
+
+    \item \textbf{Resource Sharing and Coordination:} \emph{Relevant.} Multiple concurrent producers and consumers share the same logical log; global ordering is coordinated by the consensus leader, while local concurrency relies on read-write locks and atomic counters.
+
+    \item \textbf{Performance and Concurrency:} \emph{Relevant.} Binary serialization, HTTP/2 multiplexing, buffered sequential disk I/O, and stack-allocated framing buffers minimize overhead under concurrent load.
+
+    \item \textbf{Openness and Interoperability:} \emph{Relevant.} Exposing the service via standard gRPC/Protocol Buffers and exporting telemetry in OpenTelemetry format allow heterogeneous clients and external monitoring tools to integrate cleanly.
+
+    \item \textbf{Evolvability and Maintainability:} \emph{Relevant.} Decoupling storage, RPC handling, security, discovery, consensus, lifecycle management, and load balancing behind minimal interfaces allows individual subsystems to evolve independently.
+
+    \item \textbf{Economy and Costs:} \emph{Secondary (local deployment focus).} Multiplexing client and consensus traffic onto a single TCP port and packaging static binaries into minimal container images keep local resource usage low without requiring paid cloud infrastructure.
+\end{itemize}
 
 \section{Design}\label{design}
 
