@@ -7,6 +7,8 @@
 \usepackage{url}
 \usepackage{natbib}
 \usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
 \usepackage{cleveref} % this must be the last package to be loaded
 
 \lstset{
@@ -23,7 +25,7 @@
 \title{\LARGE
     Fault-Tolerant Distributed Commit Log in Go
 }
-\subtitle{Final Report for the Distributed Systems Course -- A.Y. 2025/2026}
+\subtitle{Final Report for the Distributed Systems Course (A.Y. 2025/2026)}
 
 \author{
     Giuseppe Gambacorta \\ \emailaddr{giuseppe.gambacorta2@studio.unibo.it}
@@ -36,9 +38,9 @@
 \maketitle
 
 \begin{abstract}
-    This report presents the design, implementation, and validation of a fault-tolerant, replicated distributed commit log written in Go. The project takes inspiration from Travis Jeffery's book \emph{Distributed Services with Go: Your Guide to Reliable, Scalable, and Maintainable Systems}~\cite{jeffery2021distributed}, as well as the foundational principles of distributed storage, fault tolerance, replication, and consistency introduced by Prof.~Robert Morris in MIT's 6.824 \emph{Distributed Systems} Lecture~3 (GFS: Google File System)~\cite{morris2020mit6824}.
+    This report presents the design, implementation, and validation of a distributed, replicated, and fault-tolerant \emph{commit log} written in Go. The project takes inspiration from Travis Jeffery's book \emph{Distributed Services with Go: Your Guide to Reliable, Scalable, and Maintainable Systems}~\cite{jeffery2021distributed} and from the foundational principles of distributed storage, fault tolerance, replication, and consistency introduced by Prof.~Robert Morris in Lecture~3 of MIT 6.824 \emph{Distributed Systems} (GFS: Google File System)~\cite{morris2020mit6824}.
 
-    Following an incremental progression modeled on the book, the system is built layer by layer: (1) an append-only segmented binary log on disk; (2) typed unary and streaming RPC APIs via Protocol Buffers and gRPC; (3) end-to-end security with a private Certificate Authority, mutual TLS (mTLS), and role-based access control (ACL); (4) observability through structured JSON logging, traces, and metrics; (5) decentralized server-to-server service discovery via gossip and a unified node lifecycle manager; (6) leader election, quorum log replication, and snapshotting via Raft consensus multiplexed with gRPC on a single TCP port; (7) client-side discovery and load balancing routing writes to the leader and reads across followers; and (8) an interactive CLI paired with containerized deployment via Docker Compose.
+    Following an incremental progression modeled on the book, the system is built layer by layer: starting from a segmented \emph{append-only} binary log on disk, it adds typed unary and streaming RPC APIs via Protocol Buffers and gRPC, \emph{end-to-end} security with a private Certificate Authority, mutual TLS (mTLS), and role-based access control (ACL), and observability through structured JSON logging, traces, and metrics. At the cluster level, nodes perform decentralized server-to-server \emph{service discovery} via a \emph{gossip} protocol managed by a unified node lifecycle orchestrator, and achieve leader election, quorum log replication, and \emph{snapshotting} through Raft consensus multiplexed with gRPC on a single TCP port. Finally, client-side \emph{discovery} and \emph{load balancing} automatically route writes to the leader and reads across followers, exposed via an interactive CLI and a containerized deployment with Docker Compose.
 
     Prioritizing Consistency and Partition Tolerance (CP), the cluster preserves durability and supports automatic leader failover without external brokers or proxies. Source code: \url{https://github.com/GiuseppeGambacorta/GolangDistributedSystem}.
 \end{abstract}
@@ -47,336 +49,885 @@
 
 \section*{Disclaimer}
 
-During the preparation of this work, the author used Large Language Model (LLM) tools (specifically Google Antigravity / Gemini) as an interactive assistant to learn distributed systems concepts, modernize deprecated 2021 APIs and libraries from the reference book~\cite{jeffery2021distributed} to current Go practices, review and debug code, organize technical documentation, and draft \LaTeX{} text.
+During the preparation of this work, the author used tools based on Large Language Models (LLM, specifically Google Antigravity / Gemini) as an interactive assistant to study distributed systems concepts, modernize outdated 2021 APIs and libraries from the reference book~\cite{jeffery2021distributed} toward current Go practices, review and debug the code, and translate into English (as well as format in \LaTeX{}) the report and technical documentation originally written primarily in Italian.
 
-After using these tools, the author reviewed, tested, and edited all code and report content as needed and takes full responsibility for the content of the final report and software artifact.
+After using these tools, the author reviewed, tested, and edited all code and report content as needed, taking full responsibility for the final report and the software artifact.
 
 \section{Concept}\label{concept}
 
-This project consists of a distributed backend service implementing a fault-tolerant, replicated \textbf{commit log}, accompanied by an interactive Command-Line Interface (CLI) client and a headless execution mode for containerized deployments. A commit log (or Write-Ahead Log) is an ordered, immutable, append-only sequence of records addressed by monotonically increasing integer offsets---the foundational abstraction behind distributed event-streaming platforms such as Apache Kafka~\cite{kreps2011kafka} and replicated storage systems.
+This project consists of a distributed backend service implementing a replicated, fault-tolerant \textbf{commit log}, accompanied by an interactive command-line interface (CLI) client and a \emph{headless} execution mode for containerized deployment. A commit log (or Write-Ahead Log) is an ordered, immutable, \emph{append-only} sequence of records addressed by monotonically increasing integer offsets: it is the foundational abstraction behind distributed event-streaming platforms such as Apache Kafka~\cite{kreps2011kafka} and replicated storage systems.
 
 \begin{itemize}
-    \item \textbf{Intended Users:} The system targets developers, system operators, and upstream backend services that need durable, totally ordered event storage with reliable replication and real-time consumption.
+    \item \textbf{Intended Users:} Backend developers and distributed applications requiring durable, replicated, totally ordered event storage as an infrastructure component, as well as operators responsible for managing or testing the cluster.
 
-    \item \textbf{Use Case:} Producers continuously append binary payloads (such as application events, telemetry records, or transaction entries) to the log and receive a unique sequential offset confirming durability. Consumers retrieve historical records by offset or subscribe to a live stream to receive new entries in real time as they are committed across the cluster.
+    \item \textbf{Use Case:} Producer services append binary payloads (such as application events, telemetry records, or transactional logs) and receive a unique sequential offset confirming durability, while consumer services retrieve historical records by offset or subscribe to a live stream as entries are committed. In the current prototype, these read and write workflows are exercised directly through the included terminal interface.
 
-    \item \textbf{Interactions:} Human operators interact through a menu-driven terminal CLI (supporting both single request--reply operations and continuous streaming sessions), while programmatic clients invoke the service over networked RPC channels. Behind the scenes, cluster nodes continuously exchange background messages to maintain cluster membership, elect a leader, monitor health via heartbeats, and replicate log entries.
+    \item \textbf{Interactions:} Currently, users interact with the system through a menu-driven terminal CLI (supporting both single request-response operations and continuous streaming sessions); in a real application context, however, the service is intended to be integrated directly into external applications via its network RPC interface. Behind the scenes, cluster nodes continuously exchange background messages to maintain cluster membership, elect a leader, monitor health via heartbeats, and replicate log entries.
 
-    \item \textbf{Roles:} The system separates principals into distinct operational roles:
+    \item \textbf{Roles:} The system separates \emph{principals} into distinct operational roles:
     \begin{itemize}
-        \item \emph{Producer/Admin clients (\texttt{root}):} authorized to append new records, read existing entries, and query cluster topology.
-        \item \emph{Read-only clients (\texttt{reader}):} restricted exclusively to consuming records and subscribing to live streams.
-        \item \emph{Cluster Nodes (Leader and Followers):} symmetric backend instances that coordinate dynamically; one elected \textbf{Leader} serializes and replicates all writes, while \textbf{Followers} maintain replicas and serve read traffic.
+        \item \emph{Producer/Admin Client (\texttt{root}):} authorized to append new records, read existing entries, and query cluster topology.
+        \item \emph{Read-Only Client (\texttt{reader}):} strictly limited to consuming records and subscribing to live streams.
+        \item \emph{Cluster Nodes (Leader and Followers):} symmetric backend instances that coordinate dynamically; an elected \textbf{Leader} serializes and replicates all writes, while \textbf{Followers} maintain replicas and serve read traffic.
     \end{itemize}
 
-    \item \textbf{Data:} Each node persistently stores two categories of data on its local disk: the user-facing append-only commit log (serialized records and offset indexes) and internal coordination state (consensus log entries, election metadata, and compacted snapshots) required to guarantee consistency across restarts.
+    \item \textbf{Data:} Each node persistently stores two categories of data on its local disk: the user-visible \emph{append-only} commit log (serialized records and offset indexes) and internal coordination state (consensus log entries, election metadata, and compacted snapshots) required to preserve consistency across restarts.
 
-    \item \textbf{Why Distribution Is Needed:} A single-node commit log represents a single point of failure and an inherent throughput bottleneck. Distribution is required for three core reasons:
+    \item \textbf{Why Distribution Is Needed:} A single-node commit log represents a \emph{single point of failure} and an inherent throughput bottleneck. Distribution is necessary for three main reasons:
     \begin{enumerate}
-        \item \emph{Fault Tolerance:} Replicating committed records across a quorum of $N$ independent nodes eliminates single points of failure and allows the cluster to survive $\lfloor(N-1)/2\rfloor$ simultaneous node crashes without data loss.
-        \item \emph{Read Scalability:} Separating the single write coordinator (Leader) from multiple read replicas (Followers) enables horizontal scaling of read-heavy workloads without saturating the leader.
-        \item \emph{Operational Continuity and Failover Transparency:} When a leader node crashes or is taken offline for maintenance, the remaining nodes automatically elect a new leader and clients transparently discover the updated topology without manual reconfiguration.
+        \item \emph{Fault Tolerance:} replicating committed records across a quorum of $N$ independent nodes eliminates \emph{single points of failure} and allows the cluster to survive up to $\lfloor(N-1)/2\rfloor$ simultaneous crashes without data loss.
+        \item \emph{Read Scalability:} separating the single write coordinator (Leader) from multiple read replicas (Followers) enables \emph{read-heavy} workloads to scale horizontally without saturating the leader.
+        \item \emph{Operational Continuity and Failover Transparency:} when a leader node crashes or is shut down for maintenance, the remaining nodes automatically elect a new leader and clients transparently discover the updated topology without manual reconfiguration.
     \end{enumerate}
 \end{itemize}
 
 \section{Requirements Elicitation and Analysis}\label{requirements}
 
-This section defines the domain terminology, the functional and non-functional requirements of the system along with their acceptance criteria, the implementation constraints, and the relevant distributed systems features.
+This section defines domain terminology, functional and non-functional requirements with their acceptance criteria, implementation constraints, and relevant distributed system features.
 
 \paragraph{Domain Glossary}
 
 \begin{description}
-    \item[Commit Log] An append-only, totally ordered sequence of binary records persisted to disk.
-    \item[Offset] A zero-based monotonically increasing 64-bit unsigned integer uniquely identifying a record's position in the log.
-    \item[Segment] A bounded pair of files storing records and their byte-offset index, rotated automatically when size limits are reached.
+    \item[Commit Log] An \emph{append-only}, totally ordered sequence of binary records persisted on disk.
+    \item[Offset] A 64-bit unsigned integer starting at zero and increasing monotonically, uniquely identifying a record's position in the log.
+    \item[Segment] A bounded pair of files storing records and their corresponding byte-position index, automatically rotated when size thresholds are reached.
+    \item[mTLS (Mutual TLS)] Bidirectional cryptographic authentication in which both endpoints verify each other's X.509 certificates signed by a shared Certificate Authority.
+    \item[ACL (Access Control List)] A set of authorization rules mapping authenticated identities to permitted actions.
+    \item[Gossip] A decentralized peer-to-peer protocol for disseminating cluster membership and detecting failed nodes without a central registry.
     \item[Term] A monotonically increasing logical clock used by consensus nodes to order leader elections and detect stale leaders.
     \item[Quorum] A strict majority of voting nodes ($\lfloor N/2 \rfloor + 1$) required to elect a leader or commit a write.
-    \item[Finite-State Machine (FSM)] Deterministic state component executed identically on every node once a consensus entry is committed.
-    \item[mTLS (Mutual TLS)] Two-way cryptographic authentication where both communicating endpoints verify each other's X.509 certificates signed by a shared Certificate Authority.
-    \item[ACL (Access Control List)] Set of authorization rules mapping authenticated identities to permitted actions.
-    \item[Gossip] Decentralized peer-to-peer protocol for disseminating cluster membership and detecting failed nodes without a central registry.
+    \item[Finite-State Machine (FSM)] A deterministic state component executed identically on every node once a consensus entry is committed.
 \end{description}
 
 \paragraph{Functional Requirements}
 
 \begin{enumerate}
-    \item \textbf{Durable Record Append and Retrieval:} The system must allow authorized clients to append arbitrary binary records to the log and retrieve any persisted record by its offset. \textbf{Acceptance criterion:} Writing a record returns a monotonically increasing offset; reading that offset returns the exact original bytes, while requesting a non-existent offset returns a structured out-of-range error.
+    \item \textbf{Durable Record Append and Retrieval:} The system must allow authorized clients to append arbitrary binary records to the log and retrieve any stored record by its offset. \textbf{Acceptance criterion:} writing a record returns a monotonically increasing offset; reading that offset returns the exact original bytes, while requesting a non-existent offset returns a structured \emph{out-of-range} error.
 
-    \item \textbf{Decentralized Cluster Discovery:} Cluster nodes must automatically discover joining peers and detect leaving or failed nodes without relying on an external service registry. \textbf{Acceptance criterion:} Starting a new node with the address of an existing cluster member propagates membership across the cluster; gracefully shutting down a node notifies peers of its departure.
+    \item \textbf{Decentralized Cluster Discovery:} Cluster nodes must automatically discover joining peers and detect leaving or failed nodes without relying on an external service registry. \textbf{Acceptance criterion:} launching a new node with an existing member's address propagates membership across the entire cluster; gracefully shutting down a node notifies peers of its departure.
 
-    \item \textbf{Leader Election and Quorum Replication:} The cluster must elect a single authoritative leader responsible for accepting writes and replicating every record to a majority of nodes before acknowledging success. \textbf{Acceptance criterion:} A record written to the leader becomes readable on follower replicas, while a direct write request sent to a follower is rejected.
+    \item \textbf{Leader Election and Quorum Replication:} The cluster must elect a single authoritative leader responsible for accepting writes and replicating each record to a majority of nodes before acknowledging success. \textbf{Acceptance criterion:} a record written on the leader becomes readable on follower replicas, while a write request sent directly to a follower is rejected.
 
-    \item \textbf{Cluster Topology Inspection and Client-Side Routing:} Clients must be able to query cluster topology from any node and automatically direct writes to the leader while distributing reads across followers. \textbf{Acceptance criterion:} Connecting a client to a follower seed address still routes write operations to the current leader and balances read operations across follower nodes.
+    \item \textbf{Cluster Topology Inspection and Client-Side Routing:} Clients must be able to query cluster topology from any node and automatically route writes to the leader while distributing reads across followers. \textbf{Acceptance criterion:} connecting a client to a follower's \emph{seed} address still routes writes to the current leader and balances reads across follower nodes.
 
-    \item \textbf{Authentication and Role-Based Authorization:} All client-to-server and node-to-node communications must be mutually authenticated, and operations must be authorized according to user roles (\texttt{root} for read/write, \texttt{reader} for read-only). \textbf{Acceptance criterion:} Connections lacking a valid CA-signed certificate fail at the handshake; a \texttt{reader} client succeeds on read operations but is rejected with a permission-denied error when attempting to write.
+    \item \textbf{Role-Based Authentication and Authorization:} All client-server and node-to-node communications must be mutually authenticated, and operations must be authorized based on user roles (\texttt{root} for read/write, \texttt{reader} for read-only). \textbf{Acceptance criterion:} connections lacking a valid CA-signed certificate fail during the handshake; a \texttt{reader} client can read records but is rejected with a \emph{permission-denied} error when attempting to write.
 
-    \item \textbf{Observability:} Each node must record structured operational logs, metrics, and request traces to enable auditing and debugging of distributed behavior. \textbf{Acceptance criterion:} Processing client requests generates structured log, trace, and metric records containing method name, authenticated subject, and request latency.
+    \item \textbf{Observability:} Each node must record structured operational logs, metrics, and request traces to enable auditing and debugging of distributed behavior. \textbf{Acceptance criterion:} processing client requests generates structured log, trace, and metric entries containing the method name, authenticated subject, and request latency.
 
-    \item \textbf{User Interaction Interface:} The system must provide a straightforward interface allowing users and operators to start nodes, connect to the cluster, and perform read, write, and topology-inspection operations. \textbf{Acceptance criterion:} An operator can launch a cluster and execute read/write operations without manually crafting raw network payloads.
+    \item \textbf{User Interaction Interface:} The system must provide an intuitive interface enabling users and operators to start nodes, connect to the cluster, and perform read, write, and topology inspection operations. \textbf{Acceptance criterion:} an operator can start a cluster and execute read/write operations without manually crafting raw network payloads.
 \end{enumerate}
 
 \paragraph{Non-Functional Requirements}
 
 \begin{enumerate}
-    \item \textbf{Strong Consistency on Writes (CP part of CAP~\cite{gilbert2002cap}):} The system must prioritize Consistency and Partition Tolerance over availability during network partitions or minority-quorum failures. No acknowledged write may be lost or diverge across surviving nodes. \textbf{Acceptance criterion:} In a 3-node cluster, stopping one node still allows writes to commit consistently on the surviving majority (2/3), whereas an isolated minority node refuses writes.
+    \item \textbf{Strong Consistency on Writes (CP side of the CAP theorem~\cite{gilbert2002cap}):} The system must prioritize Consistency and Partition Tolerance over availability during network partitions or failures that reduce quorum. No acknowledged write may be lost or diverge among surviving nodes. \textbf{Acceptance criterion:} in a 3-node cluster, stopping one node still allows writes to commit consistently on the surviving majority (2/3), whereas an isolated minority node rejects writes.
 
-    \item \textbf{Fault Tolerance and Idempotent Recovery:} A cluster of $N$ nodes must tolerate up to $\lfloor(N-1)/2\rfloor$ simultaneous node failures, and restarted nodes must synchronize missed entries without duplicating previously stored records. \textbf{Acceptance criterion:} Stopping the leader triggers automatic election of a new leader among the remaining nodes; restarting the stopped node brings its log into exact alignment with the cluster with zero duplicate offsets.
+    \item \textbf{Fault Tolerance and Idempotent Recovery:} A cluster of $N$ nodes must tolerate up to $\lfloor(N-1)/2\rfloor$ simultaneous failures, and restarted nodes must catch up on missed entries without duplicating previously stored records. \textbf{Acceptance criterion:} stopping the leader triggers automatic election of a new leader among the remaining nodes; restarting the stopped node realigns its log exactly with the cluster with zero duplicate offsets.
 
-    \item \textbf{Read Scalability and Zero-Hop Client Routing:} Read traffic should be load-balanced across follower replicas directly from the client without introducing an intermediate proxy bottleneck. \textbf{Acceptance criterion:} Consecutive read requests from a cluster-aware client are served directly by distinct follower nodes in round-robin order.
+    \item \textbf{Read Scalability and Zero-Hop Client Routing:} Read traffic must be balanced across follower replicas directly by the client without introducing an intermediate proxy bottleneck. \textbf{Acceptance criterion:} consecutive read requests from a cluster-aware client are served directly by distinct follower nodes in \emph{round-robin} order.
 
-    \item \textbf{Concurrency and Storage Efficiency:} The node must safely handle concurrent reads, writes, and background consensus traffic while guaranteeing constant-time $O(1)$ record lookup by offset. \textbf{Acceptance criterion:} Concurrent client and peer operations execute without data corruption or race conditions, and offset reads locate record byte positions directly via the fixed-width index.
+    \item \textbf{Concurrency and Storage Efficiency:} Each node must safely handle concurrent reads, writes, and consensus traffic while guaranteeing constant-time $O(1)$ record retrieval by offset. \textbf{Acceptance criterion:} concurrent client and peer operations complete without data corruption or \emph{race conditions}, and offset lookups jump directly to the byte position through the fixed-size index.
 
-    \item \textbf{Resource Safety and Clean Shutdown:} Multi-resource startup failures and concurrent shutdown signals must not leak file descriptors or leave storage buffers unflushed. \textbf{Acceptance criterion:} Sending an interrupt or termination signal shuts down membership, RPC serving, consensus, and storage files cleanly and idempotently.
+    \item \textbf{Resource Safety and Graceful Shutdown:} Partial failures while initializing multiple resources and concurrent shutdown signals must not leak file descriptors or leave buffers unflushed. \textbf{Acceptance criterion:} sending an interrupt or termination signal cleanly and idempotently closes membership, RPC server, consensus, and storage files.
 \end{enumerate}
 
 \paragraph{Implementation Requirements}
 
 \begin{enumerate}
-    \item \textbf{Programming Language:} The system must be developed in Go, chosen for its lightweight concurrency primitives (goroutines and channels), strong networking and cryptography standard library, and mature distributed-systems ecosystem. \textbf{Acceptance criterion:} The entire codebase compiles cleanly with standard Go tooling without errors or static-analysis warnings.
+    \item \textbf{Programming Language:} The system must be developed in Go, chosen for its lightweight concurrency primitives (goroutines and channels), strong standard library for networking and cryptography, and mature distributed systems ecosystem. \textbf{Acceptance criterion:} the entire codebase compiles without errors or static analysis warnings using standard Go tools.
 
-    \item \textbf{Typed RPC Communication:} Client-server communication must use Protocol Buffers and gRPC to enforce strongly typed schemas and compact binary framing over HTTP/2. \textbf{Acceptance criterion:} Service interfaces and messages are generated reproducibly from \texttt{.proto} definitions.
+    \item \textbf{Typed RPC Communication:} Client-server communication must use Protocol Buffers and gRPC to enforce strongly typed schemas and compact binary serialization over HTTP/2. \textbf{Acceptance criterion:} service interfaces and message types are reproducibly generated from \texttt{.proto} definitions.
 
-    \item \textbf{Containerized Local Deployment:} The system must be runnable as an isolated multi-node cluster on a single host using Docker and Docker Compose. \textbf{Acceptance criterion:} A single Compose command builds the image and starts a working multi-node cluster with persistent per-node storage volumes.
+    \item \textbf{Containerized Local Deployment:} The system must be runnable as an isolated multi-node cluster on a single host via Docker and Docker Compose. \textbf{Acceptance criterion:} a single Compose command builds the image and launches a working multi-node cluster with per-node persistent storage volumes.
 \end{enumerate}
 
 \subsection{Relevant Distributed System Features}\label{ds-features}
 
-Evaluating the core dimensions of distributed systems highlights which properties are central to this project and which represent explicit design trade-offs:
+Evaluating the core dimensions of distributed systems highlights which properties are central to this project and which represent explicit trade-offs:
 
 \begin{itemize}
-    \item \textbf{Fault Tolerance and Dependability:} \emph{Primary driver.} Eliminating single points of failure and preventing loss or corruption of committed records are core goals; quorum replication handles node crashes and automatic leader re-election restores service within seconds.
+    \item \textbf{Fault Tolerance and Dependability:} \emph{Primary driver.} Eliminating \emph{single points of failure} and preventing loss or corruption of committed records are central objectives; quorum replication handles node crashes and automatic leader re-election restores service within seconds.
 
-    \item \textbf{Security and Trust:} \emph{Primary driver.} Because both client records and internal consensus commands traverse the network, mutual TLS authentication and role-based access control are enforced end to end.
+    \item \textbf{Security and Trust:} \emph{Primary driver.} Because both client records and internal consensus commands traverse the network, mutual TLS authentication and role-based access control are enforced \emph{end-to-end}.
 
-    \item \textbf{Transparency:} \emph{High relevance (location and failure transparency).} Client-side discovery and routing hide which physical node is currently leader and which follower handles a read, masking leader failover from callers. Replication transparency is partial for follower reads, which observe eventual consistency.
+    \item \textbf{Transparency:} \emph{High relevance (location and failure transparency).} Client-side discovery and routing hide which physical node is currently the leader and which follower serves a read, masking leader failover from callers. Replication transparency is partial for follower reads, which observe eventual consistency.
 
-    \item \textbf{Scalability:} \emph{Partially addressed.} Read throughput scales horizontally across follower replicas via client-side round-robin balancing; write throughput remains bounded by a single consensus leader.
+    \item \textbf{Scalability:} \emph{Partially satisfied.} Read throughput scales horizontally across follower replicas via client-side \emph{round-robin} balancing; write throughput remains bounded by the single consensus leader.
 
-    \item \textbf{Resource Sharing and Coordination:} \emph{Relevant.} Multiple concurrent producers and consumers share the same logical log; global ordering is coordinated by the consensus leader, while local concurrency relies on read-write locks and atomic counters.
+    \item \textbf{Resource Sharing and Coordination:} \emph{Relevant.} Many concurrent producers and consumers share the same logical log; global ordering is coordinated by the consensus leader, while local concurrency relies on read-write locks and atomic counters.
 
     \item \textbf{Performance and Concurrency:} \emph{Relevant.} Binary serialization, HTTP/2 multiplexing, buffered sequential disk I/O, and stack-allocated framing buffers minimize overhead under concurrent load.
 
-    \item \textbf{Openness and Interoperability:} \emph{Relevant.} Exposing the service via standard gRPC/Protocol Buffers and exporting telemetry in OpenTelemetry format allow heterogeneous clients and external monitoring tools to integrate cleanly.
+    \item \textbf{Openness and Interoperability:} \emph{Relevant.} Exposing the service via standard gRPC/Protocol Buffers and exporting OpenTelemetry telemetry enables clean integration with heterogeneous clients and external monitoring tools.
 
-    \item \textbf{Evolvability and Maintainability:} \emph{Relevant.} Decoupling storage, RPC handling, security, discovery, consensus, lifecycle management, and load balancing behind minimal interfaces allows individual subsystems to evolve independently.
+    \item \textbf{Evolvability and Maintainability:} \emph{Relevant.} Decoupling storage, RPC handling, security, discovery, consensus, lifecycle management, and load balancing behind minimal interfaces allows each subsystem to evolve independently.
 
-    \item \textbf{Economy and Costs:} \emph{Secondary (local deployment focus).} Multiplexing client and consensus traffic onto a single TCP port and packaging static binaries into minimal container images keep local resource usage low without requiring paid cloud infrastructure.
+    \item \textbf{Cost Efficiency:} \emph{Secondary (local deployment focus).} Multiplexing client and consensus traffic on a single TCP port and packaging static binaries into minimal container images keeps local resource consumption low without requiring paid cloud infrastructure.
 \end{itemize}
 
 \section{Design}\label{design}
 
-This chapter explains the architectural and behavioral strategies devised to meet the requirements and distributed system trade-offs established in \cref{requirements} and \cref{ds-features}. In keeping with separation of concerns, the design remains independent of concrete language libraries and vendor implementations, which are detailed in \cref{implementation}.
+This chapter outlines the architectural and behavioral strategies designed to satisfy the requirements and distributed system trade-offs established in \cref{requirements} and \cref{ds-features}. Respecting separation of concerns, the design remains independent of concrete libraries and vendor-specific implementations, which are covered in \cref{implementation}.
 
 \subsection{Architecture}\label{architecture}
 
-The system adopts a \textbf{hybrid layered and Leader--Follower replicated state machine architecture}, paired with a \textbf{decentralized peer-to-peer gossip discovery plane} and \textbf{client-side request routing}.
+The system follows a \textbf{layered architecture distributed across multiple nodes coordinated in Leader-Follower mode}. Each individual node modularly encapsulates its responsibilities from the persistence layer up to the network, while multiple nodes cooperate to form a replicated cluster (illustrated in \cref{fig:architecture-layers}):
 
-\begin{itemize}
-    \item \textbf{Leader--Follower Consensus vs.\ Leaderless Pull Replication:} A naive decentralized alternative links peers via gossip and lets each node periodically pull missing offsets from neighbors (\emph{leaderless pull-based replication}). However, without a designated primary authority, pairs or meshes of nodes continuously re-fetch newly exposed records from one another and assign independent local offsets, generating infinite replication cycles and redundant $O(N^2)$ network traffic whenever concurrent updates occur. Adopting a \textbf{single-leader push-based consensus model} establishes an explicit asymmetric hierarchy: one elected \textbf{Leader} serializes writes, assigns canonical log offsets, and pushes entries to \textbf{Followers}, eliminating replication loops and ensuring global ordering.
+\begin{enumerate}
+    \item \textbf{Storage Layer (Commit Log):} At the base of each node sits the local persistence engine, which stores records sequentially (\emph{append-only}) and splits them into indexed segments for fast lookups by offset.
 
-    \item \textbf{Per-Node Layered Separation:} Internally, each node separates responsibilities into six cooperating layers managed by a single node lifecycle orchestrator: (1) an edge single-port TCP multiplexer, (2) an authenticated and authorized RPC boundary, (3) a replicated log coordinator backed by a deterministic Finite-State Machine (FSM), (4) a segmented binary persistence engine, (5) a gossip-based peer membership module, and (6) an observability pipeline.
-\end{itemize}
+    \item \textbf{Service API, Security, and Observability Layer:} Above storage lies the network RPC interface exposing write, read, streaming, and cluster inspection operations. This layer transparently integrates cross-cutting mechanisms for mutual authentication (mTLS), role-based permission checks (ACL \texttt{root}/\texttt{reader}), and request logging/tracing before requests reach the log.
+
+    \item \textbf{Coordination and Cluster Layer (Nodes, Discovery, and Consensus):} To overcome single-node limits, multiple instances join into a cluster. A decentralized discovery module (gossip) automatically detects joining and leaving nodes, while the consensus engine coordinates nodes in a \textbf{Leader-Follower} relationship: a single elected Leader handles writes and replicates them by quorum to Followers (avoiding the replication loops typical of leaderless approaches). A network multiplexer lets the node accept both client calls and consensus traffic on the same port, all orchestrated by a node lifecycle manager.
+
+    \item \textbf{Client Layer (Client-Side Discovery and Routing):} Clients connect directly to cluster nodes without an intermediate proxy: they query any node to discover the current Leader and Followers, automatically routing writes to the Leader and distributing reads across Followers.
+\end{enumerate}
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.88\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        layer/.style={draw, thick, rounded corners=3pt,
+                      minimum width=11.0cm, minimum height=1.05cm,
+                      align=center, font=\footnotesize}
+    ]
+        \draw[draw=gray!60!black, dashed, thick, rounded corners=4pt, fill=gray!3]
+            (-5.85, -0.75) rectangle (5.85, 4.30);
+        \node[font=\scriptsize\bfseries, text=gray!65!black, anchor=west] at (-5.75, 4.50)
+            {Single cluster node};
+
+        \node[layer, fill=gray!10, draw=gray!65!black] (l4) at (0, 5.55)
+            {\textbf{Layer 4: Client} \\ \scriptsize Client-side discovery (\texttt{Resolver}) and routing (\texttt{Picker} round-robin)};
+
+        \node[layer, fill=orange!10, draw=orange!65!black] (l3) at (0, 3.55)
+            {\textbf{Layer 3: Coordination and Cluster} \\ \scriptsize TCP Multiplexer $\cdot$ Gossip $\cdot$ Leader-Follower Consensus $\cdot$ Lifecycle Manager};
+
+        \node[layer, fill=teal!8, draw=teal!60!black] (l2) at (0, 1.78)
+            {\textbf{Layer 2: Service API, Security, and Observability} \\ \scriptsize gRPC RPC $\cdot$ mTLS and role-based ACL (\texttt{root}/\texttt{reader}) $\cdot$ Logs, metrics, and traces};
+
+        \node[layer, fill=blue!8, draw=blue!60!black] (l1) at (0, 0.0)
+            {\textbf{Layer 1: Local Storage (Commit Log)} \\ \scriptsize Segmented \emph{append-only} binary log (\texttt{.store} + \texttt{.index}), $O(1)$ reads};
+
+        \draw[<->, thick, gray!70!black] (l4.south) -- (l3.north)
+            node[midway, right=4pt, font=\scriptsize] {mTLS RPC (writes to Leader, reads to Followers)};
+        \draw[<->, thick, gray!70!black] (l3.south) -- (l2.north)
+            node[midway, right=4pt, font=\scriptsize] {client / consensus traffic demux};
+        \draw[<->, thick, gray!70!black] (l2.south) -- (l1.north)
+            node[midway, right=4pt, font=\scriptsize] {abstract Commit Log interface};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Four-layer architecture of the system, from the local storage engine up to the client layer.}\label{fig:architecture-layers}
+\end{minipage}
+\end{center}
+
+This layered separation guarantees strong decoupling: the API layer interacts with the log through a simple abstract interface, making the transition from a single-node log to a distributed, replicated log transparent.
 
 \subsection{Infrastructure}\label{infrastructure}
 
-The distributed infrastructure consists of $N$ symmetric \textbf{Cluster Node} instances (typically an odd number such as $N=3$ or $N=5$ to maximize fault tolerance per node cost), any number of external \textbf{Client} processes, and an offline \textbf{Certificate Authority (CA)} used prior to runtime to issue cryptographic identities. No external proxies, message brokers, or external coordination registries are required.
+The system infrastructure consists of three main elements, with no need for central coordination servers, intermediate proxies, or external load balancers:
 
 \begin{itemize}
-    \item \textbf{Network Distribution:} Cluster nodes can be deployed either as independent processes bound to distinct local ports or as isolated containers communicating over a virtual bridge network. Each node exposes only two network endpoints: a \textbf{gossip port} dedicated to peer membership and a single \textbf{multiplexed TCP port} serving both external client RPC traffic and internal inter-node consensus streams.
+    \item \textbf{Cluster nodes ($N$ symmetric instances):} Every node runs the same executable and owns its own persistent local disk storage. In a distributed setup, an odd number of nodes is typically used ($N = 3$ or $N = 5$), because consensus requires a strict majority ($\lfloor N/2 \rfloor + 1$): a 3-node cluster tolerates 1 failure, whereas adding a fourth node would not increase fault tolerance and would only raise the quorum cost.
+    \item \textbf{External clients:} One or more independent processes (currently the interactive CLI, or in general any client application) connecting directly to cluster nodes to write, read, or inspect topology.
+    \item \textbf{Offline Certificate Authority (CA):} Not an active runtime service, but a preparatory component used before startup to generate and sign the cryptographic certificates distributed to nodes and clients.
+\end{itemize}
 
-    \item \textbf{Naming and Two-Level Discovery:} Component discovery operates without a centralized service registry. Internally, a newly launched node requires only one or more seed gossip addresses; peer addresses and RPC endpoints (advertised as node metadata tags) then disseminate automatically across the cluster mesh. Externally, a client connects using a logical target address pointing to any seed node, invokes the cluster topology query endpoint to discover all active nodes and the current leader, and opens direct connections to those endpoints.
+\paragraph{Network distribution.}
+The same infrastructure can be deployed in two equivalent configurations: as separate local processes on the same host (listening on distinct ports) or as isolated containers connected to a dedicated virtual network, each with its own persistent disk volume. Each node exposes only two network endpoints:
+\begin{itemize}
+    \item a \textbf{gossip port}, dedicated exclusively to exchanging membership information among nodes;
+    \item a \textbf{single multiplexed TCP port}, receiving both client RPC requests and internal inter-node consensus and replication traffic.
+\end{itemize}
+
+\paragraph{Naming and discovery.}
+Each node is identified by a unique logical name (e.g., \texttt{node-1}) and its network addresses, while transport-layer security binds nodes and clients to their respective TLS certificates. Component discovery operates on two levels without external registries:
+\begin{itemize}
+    \item \textbf{Inter-node (internal):} A new node only needs to know the gossip address of one already-active (\emph{seed}) node. Once connected, the gossip protocol automatically disseminates its presence and RPC address across the entire cluster via node metadata tags.
+    \item \textbf{Client-to-cluster (external):} The client initially points to the address of any node in the cluster, queries the discovery endpoint to obtain the complete list of active nodes and the current Leader identity, and opens direct connections to each of them.
 \end{itemize}
 
 \subsection{Modelling}\label{modelling}
 
-The domain model captures local log persistence primitives, cluster membership entities, and authorization principals:
+The domain model describes the data structures underlying local persistence, cluster topology, and access control, together with the events and messages exchanged among components.
 
+\paragraph{Domain entities.}
 \begin{itemize}
-    \item \textbf{Domain Entities:}
-    \begin{itemize}
-        \item \emph{Record:} The atomic, immutable log entry carrying a sequential 64-bit \texttt{Offset}, an opaque binary \texttt{Value} payload, and optional consensus metadata (\texttt{Term} and entry \texttt{Type}).
-        \item \emph{Store and Index:} Low-level storage abstractions within each segment. A \emph{Store} appends variable-length records prefixed with an 8-byte unsigned big-endian length header; an \emph{Index} stores fixed 12-byte lookup entries (4-byte relative offset plus 8-byte file byte position), enabling constant-time $O(1)$ random reads.
-        \item \emph{Segment:} Pairs one \texttt{.store} file and one \texttt{.index} file sharing an immutable \texttt{BaseOffset} and tracking \texttt{NextOffset}, rotating transparently to a new pair when configured byte thresholds are exceeded.
-        \item \emph{ClusterNode and ClusterTopology:} Represent each participating replica (\texttt{ID}, \texttt{RpcAddr}, and boolean \texttt{IsLeader}) exposed to clients during topology resolution.
-        \item \emph{Principal:} Authenticated caller identity (\texttt{root} or \texttt{reader}) extracted from transport certificates and evaluated against access control policies.
-    \end{itemize}
-
-    \item \textbf{Domain Events:} Key state transitions emit or trigger internal events: \texttt{RecordAppended} (waking idle streaming consumers), \texttt{MemberJoined}, \texttt{MemberLeftOrFailed}, \texttt{LeaderElected}, and \texttt{SnapshotPersisted}.
-
-    \item \textbf{Exchanged Messages and State Mapping:} Clients exchange typed write commands, read/topology queries, and bidirectional streams, while nodes exchange consensus replication/election RPCs and gossip digests. Persistent state maps cleanly onto each node via a \textbf{Dual-Log layout}: each node keeps an isolated \emph{User Log} containing client records alongside an internal \emph{Consensus Store} holding replicated commands, persistent term/vote metadata, and point-in-time snapshots.
+    \item \textbf{Record:} The atomic, immutable unit of the log. It carries a sequential 64-bit \texttt{Offset}, an opaque binary payload \texttt{Value}, and metadata used by consensus (\texttt{Term} and operation \texttt{Type}).
+    \item \textbf{Store and Index:} The two low-level structures managing files on disk. The \emph{Store} appends records sequentially, each prefixed with an 8-byte length header; the \emph{Index} maps every relative offset to its exact byte position in the Store using fixed 12-byte entries (4-byte relative offset + 8-byte position), enabling constant-time $O(1)$ random reads.
+    \item \textbf{Segment:} A pair consisting of a \texttt{.store} file and an \texttt{.index} file associated with a fixed \texttt{BaseOffset} and an increasing \texttt{NextOffset}. When a segment exceeds its configured size threshold, the system automatically opens a new one.
+    \item \textbf{Log:} The ordered sequence of all segments on disk. It exposes high-level operations (\emph{append}, read by offset, truncation of old segments), always directing writes to the active segment and reads to the segment containing the requested offset.
+    \item \textbf{Server (cluster topology):} Describes each participating node via its identifier (\texttt{Id}), RPC address (\texttt{RpcAddr}), and boolean \texttt{IsLeader} flag, returned to clients during discovery.
+    \item \textbf{Principal:} The authenticated identity of the caller (\texttt{root} or \texttt{reader}) extracted from the TLS certificate during connection and used to verify read or write permissions.
 \end{itemize}
 
+\paragraph{Domain events.}
+System evolution is driven by internal and network events:
+\begin{itemize}
+    \item \emph{Log write and rotation:} appending a new record increments the offset, notifies any waiting streaming consumers, and triggers creation of a new segment upon reaching the size limit.
+    \item \emph{Cluster membership:} node joins, graceful departures, or failure detection via gossip update the cluster composition.
+    \item \emph{Consensus and compaction:} Leader election or change, commit of a newly replicated entry onto the Finite-State Machine, and creation or restoration of a log snapshot.
+\end{itemize}
+
+\paragraph{Exchanged messages and state (Dual-Log layout).}
+Components communicate through three families of messages: (i) client RPC requests (write, read, streaming, and topology query), (ii) internal inter-node consensus messages (vote requests, heartbeats, entry replication, and snapshot transfer), and (iii) gossip messages for synchronizing members and their metadata.
+
+On the persistence side, each node cleanly separates data through a \textbf{Dual-Log layout}: it maintains a \emph{User Log} (holding client-visible records) alongside an internal \emph{Consensus Store} (holding the replicated consensus log, \emph{term}/vote metadata, and snapshots). The Consensus Store acts as the durable source of truth from which the User Log can be consistently realigned upon node restart.
+
+\newpage
 \subsection{Interaction}\label{interaction}
 
-System interactions split into four coordinated communication workflows across clients and cluster nodes.
+System interactions combine synchronous and streaming RPC calls between clients and nodes (over mutually authenticated mTLS channels), internal consensus streams between nodes (multiplexed on the same TCP port via a distinguishing leading byte), and periodic gossip exchanges on a dedicated port. Overall operation splits into the four workflows below (summarized together in \cref{fig:interaction-sequence}).
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.96\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        actor/.style={draw=gray!70!black, fill=gray!10, thick, rounded corners=3pt,
+                      minimum width=2.8cm, minimum height=0.85cm, align=center, font=\footnotesize\bfseries},
+        msg/.style={->, thick},
+        ret/.style={->, dashed, thick},
+        note/.style={draw=gray!60!black, fill=yellow!12, rounded corners=2pt,
+                     font=\scriptsize, align=center, inner sep=2.5pt},
+        phaselbl/.style={font=\scriptsize\bfseries, text=gray!70!black, anchor=west}
+    ]
+        \fill[gray!6, rounded corners=3pt] (-1.6, -0.75) rectangle (15.4, -2.50);
+        \fill[orange!5, rounded corners=3pt] (-1.6, -2.75) rectangle (15.4, -8.15);
+        \fill[blue!5, rounded corners=3pt] (-1.6, -8.40) rectangle (15.4, -10.65);
+        \fill[teal!6, rounded corners=3pt] (-1.6, -10.90) rectangle (15.4, -13.30);
+
+        \draw[dashed, gray!65!black] (0.0, -0.45) -- (0.0, -13.45);
+        \draw[dashed, gray!65!black] (4.6, -0.45) -- (4.6, -13.45);
+        \draw[dashed, gray!65!black] (9.2, -0.45) -- (9.2, -13.45);
+        \draw[dashed, gray!65!black] (13.8, -0.45) -- (13.8, -13.45);
+
+        \node[actor] (c) at (0.0, 0.0) {Client\\ \scriptsize\normalfont(\texttt{Resolver}/\texttt{Picker})};
+        \node[actor, fill=orange!10, draw=orange!65!black] (l) at (4.6, 0.0) {Leader\\ \scriptsize\normalfont(\texttt{node-1})};
+        \node[actor, fill=blue!8, draw=blue!60!black] (f1) at (9.2, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-2})};
+        \node[actor, fill=blue!8, draw=blue!60!black] (f2) at (13.8, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-3})};
+
+        \node[phaselbl] at (-1.4, -1.00) {1.\ Topology discovery};
+        \draw[msg, teal!70!black] (0.0, -1.55) -- (9.2, -1.55)
+            node[midway, above=1pt, font=\scriptsize, fill=gray!6, inner sep=1.5pt] {\texttt{GetServers()} (on a seed node)};
+        \draw[ret, teal!70!black] (9.2, -2.20) -- (0.0, -2.20)
+            node[midway, above=1pt, font=\scriptsize, fill=gray!6, inner sep=1.5pt] {\texttt{[node-1 (L), node-2 (F), node-3 (F)]}};
+
+        \node[phaselbl] at (-1.4, -3.02) {2.\ Quorum-replicated write};
+        \draw[msg, orange!75!black] (0.0, -3.60) -- (4.6, -3.60)
+            node[midway, above=1pt, font=\scriptsize, fill=orange!5, inner sep=1.5pt] {\texttt{Produce(record)} [mTLS + ACL]};
+        \node[note] at (4.6, -4.22) {Append \texttt{raft/log}};
+        \draw[msg, orange!70!black] (4.6, -4.90) -- (9.2, -4.90)
+            node[midway, above=1pt, font=\scriptsize, fill=orange!5, inner sep=1.5pt] {\texttt{AppendEntries} (Raft)};
+        \draw[msg, orange!70!black] (4.6, -5.50) -- (13.8, -5.50)
+            node[pos=0.75, above=1pt, font=\scriptsize, fill=orange!5, inner sep=1.5pt] {\texttt{AppendEntries} (Raft)};
+        \draw[ret, orange!70!black] (9.2, -6.10) -- (4.6, -6.10)
+            node[midway, above=1pt, font=\scriptsize, fill=orange!5, inner sep=1.5pt] {\texttt{ACK}};
+        \draw[ret, orange!70!black] (13.8, -6.65) -- (4.6, -6.65)
+            node[pos=0.25, above=1pt, font=\scriptsize, fill=orange!5, inner sep=1.5pt] {\texttt{ACK} (quorum 2/3)};
+        \node[note] at (4.6, -7.20) {\texttt{FSM Apply} $\rightarrow$ \texttt{log/}};
+        \node[note] at (9.2, -7.20) {\texttt{FSM Apply} $\rightarrow$ \texttt{log/}};
+        \node[note] at (13.8, -7.20) {\texttt{FSM Apply} $\rightarrow$ \texttt{log/}};
+        \draw[ret, orange!75!black] (4.6, -7.90) -- (0.0, -7.90)
+            node[midway, above=1pt, font=\scriptsize, fill=orange!5, inner sep=1.5pt] {assigned \texttt{offset}};
+
+        \node[phaselbl] at (-1.4, -8.68) {3.\ Load-balanced follower read};
+        \draw[msg, blue!70!black] (0.0, -9.25) -- (9.2, -9.25)
+            node[midway, above=1pt, font=\scriptsize, fill=blue!5, inner sep=1.5pt] {\texttt{Consume(offset)} (round-robin on \texttt{node-2}/\texttt{node-3})};
+        \node[note] at (9.2, -9.85) {Local $O(1)$ read};
+        \draw[ret, blue!70!black] (9.2, -10.42) -- (0.0, -10.42)
+            node[midway, above=1pt, font=\scriptsize, fill=blue!5, inner sep=1.5pt] {\texttt{record}};
+
+        \node[phaselbl] at (-1.4, -11.16) {4.\ Peer-to-peer membership gossip (dedicated port)};
+        \draw[msg, teal!70!black] (13.8, -11.72) -- (4.6, -11.72)
+            node[pos=0.25, above=1pt, font=\scriptsize, fill=teal!6, inner sep=1.5pt] {\texttt{Join}/\texttt{Leave} + \texttt{rpc\_addr} tag};
+        \draw[<->, dotted, very thick, teal!70!black] (4.6, -12.30) -- (9.2, -12.30)
+            node[midway, above=1pt, font=\scriptsize, fill=teal!6, inner sep=1.5pt] {Gossip sync (SWIM)};
+        \draw[<->, dotted, very thick, teal!70!black] (9.2, -12.30) -- (13.8, -12.30)
+            node[midway, above=1pt, font=\scriptsize, fill=teal!6, inner sep=1.5pt] {Gossip sync (SWIM)};
+        \node[note] at (4.6, -12.90) {Update Raft voters};
+        \node[note] at (9.2, -12.90) {Debug log only (not Leader)};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Sequence diagram of the four main workflows: topology discovery, quorum-replicated write, load-balanced follower read, and membership gossip.}\label{fig:interaction-sequence}
+\end{minipage}
+\end{center}
 
 \subsubsection{Client-Side Discovery and Routing}\label{interaction-routing}
 
-When a client initializes a cluster-aware session against any seed node address, its resolver component queries that node's topology endpoint to obtain the full list of cluster members and identify which node currently holds leadership. The client maintains direct subconnections to all discovered peers and inspects the requested operation before dispatch: write requests are always routed to the leader subconnection, whereas read requests are distributed across follower subconnections.
+When a client opens a connection to the cluster specifying the address of any \emph{seed} node, its \emph{resolver} invokes the discovery endpoint (\texttt{GetServers}) on that node to retrieve the updated list of cluster members and identify the current Leader (\cref{fig:seq-discovery}). The client then opens direct connections to the discovered nodes and, via its \emph{picker}, automatically routes each request: writes (\texttt{Produce}, \texttt{ProduceStream}) are always sent to the Leader, whereas reads (\texttt{Consume}, \texttt{ConsumeStream}) are balanced in \emph{round-robin} across Followers (with automatic fallback to the Leader if no followers are available).
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.92\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        actor/.style={draw=gray!70!black, fill=gray!10, thick, rounded corners=3pt,
+                      minimum width=2.8cm, minimum height=0.8cm, align=center, font=\footnotesize\bfseries},
+        note/.style={draw=gray!60!black, fill=yellow!12, rounded corners=2pt,
+                     font=\scriptsize, align=center, inner sep=2.5pt}
+    ]
+        \draw[dashed, gray!65!black] (0.0, -0.42) -- (0.0, -3.15);
+        \draw[dashed, gray!65!black] (4.6, -0.42) -- (4.6, -3.15);
+        \draw[dashed, gray!65!black] (9.2, -0.42) -- (9.2, -3.15);
+        \draw[dashed, gray!65!black] (13.8, -0.42) -- (13.8, -3.15);
+
+        \node[actor] at (0.0, 0.0) {Client\\ \scriptsize\normalfont(\texttt{Resolver}/\texttt{Picker})};
+        \node[actor, fill=orange!10, draw=orange!65!black] at (4.6, 0.0) {Leader\\ \scriptsize\normalfont(\texttt{node-1})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (9.2, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-2})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (13.8, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-3})};
+
+        \draw[->, thick, teal!70!black] (0.0, -1.05) -- (9.2, -1.05)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{GetServers()} (on a seed node)};
+        \draw[->, dashed, thick, teal!70!black] (9.2, -1.75) -- (0.0, -1.75)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{[node-1 (L), node-2 (F), node-3 (F)]}};
+        \node[note] at (0.0, -2.55) {Direct connections \\ \texttt{Produce} $\rightarrow$ L, \texttt{Consume} $\rightarrow$ F};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Client-side discovery workflow via \texttt{GetServers} against any \emph{seed} node.}\label{fig:seq-discovery}
+\end{minipage}
+\end{center}
 
 \subsubsection{Quorum Write Replication}\label{interaction-write}
 
-Whenever a write request reaches the leader (after transport authentication and ACL checks), the leader wraps the append command with a 1-byte operation discriminator and submits it to the consensus layer. The leader appends the command to its internal consensus log and pushes replication messages concurrently to all known followers over mutually authenticated peer streams. Once a strict majority quorum acknowledges persisting the entry, the command becomes committed, and every node executes it deterministically through its Finite-State Machine, appending the user record to its local user log. The leader then returns the assigned offset to the waiting client.
+When a write request arrives at the Leader, the server first verifies the client's TLS identity and ACL permissions (role \texttt{root}). If the request reached a Follower directly, it would be rejected because only the Leader is allowed to accept writes. The Leader then wraps the record in an append command (prefixed by a 1-byte operation discriminator) and submits it to the consensus layer: it persists the entry in its consensus log and sends it in parallel to all Followers. As soon as a strict majority of nodes (quorum) acknowledges persisting the entry on disk, it becomes committed; every node deterministically applies it via its Finite-State Machine to its local User Log, and the Leader returns the assigned offset to the client (\cref{fig:seq-write}).
 
-\subsubsection{Follower Reads and Real-Time Streaming}\label{interaction-read}
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.92\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        actor/.style={draw=gray!70!black, fill=gray!10, thick, rounded corners=3pt,
+                      minimum width=2.8cm, minimum height=0.8cm, align=center, font=\footnotesize\bfseries},
+        note/.style={draw=gray!60!black, fill=yellow!12, rounded corners=2pt,
+                     font=\scriptsize, align=center, inner sep=2.5pt}
+    ]
+        \draw[dashed, gray!65!black] (0.0, -0.42) -- (0.0, -5.85);
+        \draw[dashed, gray!65!black] (4.6, -0.42) -- (4.6, -5.85);
+        \draw[dashed, gray!65!black] (9.2, -0.42) -- (9.2, -5.85);
+        \draw[dashed, gray!65!black] (13.8, -0.42) -- (13.8, -5.85);
 
-Standard read requests bypass the consensus round-trip and query the target follower's local user log directly via its $O(1)$ index. For continuous streaming subscriptions, if a consumer catches up to the highest committed offset, the server avoids busy-polling loops by suspending the stream handler on an internal notification channel; as soon as a new record is committed, a broadcast signal wakes all waiting subscribers simultaneously.
+        \node[actor] at (0.0, 0.0) {Client\\ \scriptsize\normalfont(\texttt{root})};
+        \node[actor, fill=orange!10, draw=orange!65!black] at (4.6, 0.0) {Leader\\ \scriptsize\normalfont(\texttt{node-1})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (9.2, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-2})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (13.8, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-3})};
+
+        \draw[->, thick, orange!75!black] (0.0, -1.05) -- (4.6, -1.05)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{Produce(record)} [mTLS + ACL]};
+        \node[note] at (4.6, -1.68) {Append \texttt{raft/log}};
+        \draw[->, thick, orange!70!black] (4.6, -2.35) -- (9.2, -2.35)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{AppendEntries} (Raft)};
+        \draw[->, thick, orange!70!black] (4.6, -2.95) -- (13.8, -2.95)
+            node[pos=0.75, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{AppendEntries} (Raft)};
+        \draw[->, dashed, thick, orange!70!black] (9.2, -3.55) -- (4.6, -3.55)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{ACK}};
+        \draw[->, dashed, thick, orange!70!black] (13.8, -4.10) -- (4.6, -4.10)
+            node[pos=0.25, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{ACK} (quorum 2/3)};
+        \node[note] at (4.6, -4.72) {\texttt{FSM Apply} $\rightarrow$ \texttt{log/}};
+        \node[note] at (9.2, -4.72) {\texttt{FSM Apply} $\rightarrow$ \texttt{log/}};
+        \node[note] at (13.8, -4.72) {\texttt{FSM Apply} $\rightarrow$ \texttt{log/}};
+        \draw[->, dashed, thick, orange!75!black] (4.6, -5.45) -- (0.0, -5.45)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {assigned \texttt{offset}};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Quorum-replicated write workflow via Raft consensus and deterministic FSM application.}\label{fig:seq-write}
+\end{minipage}
+\end{center}
+
+\subsubsection{Follower Reads and Streaming}\label{interaction-read}
+
+Read requests (\texttt{Consume}) verify the client's TLS identity and ACL permissions (\texttt{root} or \texttt{reader}), completely bypass the consensus round-trip, and read directly from the contacted node's local User Log using the $O(1)$ index (\cref{fig:seq-read}). For continuous streaming (\texttt{ConsumeStream}), the server progressively sends all records starting from the requested offset; upon reaching the end of the log, instead of burning CPU in a busy-polling loop, it suspends the handler waiting on an internal notification channel, which wakes waiting consumers when new local writes arrive (or terminates cleanly when the client closes the connection).
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.82\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        actor/.style={draw=gray!70!black, fill=gray!10, thick, rounded corners=3pt,
+                      minimum width=2.8cm, minimum height=0.8cm, align=center, font=\footnotesize\bfseries},
+        note/.style={draw=gray!60!black, fill=yellow!12, rounded corners=2pt,
+                     font=\scriptsize, align=center, inner sep=2.5pt}
+    ]
+        \draw[dashed, gray!65!black] (0.0, -0.42) -- (0.0, -3.90);
+        \draw[dashed, gray!65!black] (5.2, -0.42) -- (5.2, -3.90);
+        \draw[dashed, gray!65!black] (10.4, -0.42) -- (10.4, -3.90);
+
+        \node[actor] at (0.0, 0.0) {Client\\ \scriptsize\normalfont(\texttt{root}/\texttt{reader})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (5.2, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-2})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (10.4, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-3})};
+
+        \draw[->, thick, blue!70!black] (0.0, -1.05) -- (5.2, -1.05)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{Consume(offset 0)} [mTLS + ACL]};
+        \node[note] at (5.2, -1.65) {Local $O(1)$ read};
+        \draw[->, dashed, thick, blue!70!black] (5.2, -2.22) -- (0.0, -2.22)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{record 0}};
+
+        \draw[->, thick, blue!70!black] (0.0, -2.95) -- (10.4, -2.95)
+            node[pos=0.75, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{Consume(offset 1)} (round-robin)};
+        \draw[->, dashed, thick, blue!70!black] (10.4, -3.55) -- (0.0, -3.55)
+            node[pos=0.25, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{record 1}};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Direct follower reads in \emph{round-robin} order without a consensus round-trip.}\label{fig:seq-read}
+\end{minipage}
+\end{center}
 
 \subsubsection{Peer-to-Peer Membership Gossip}\label{interaction-gossip}
 
-In the background, nodes run a decentralized SWIM-style gossip protocol~\cite{das2002swim} to detect node arrivals, graceful departures, and silent crashes. Whenever a node observes a join or leave event, it forwards the event to its local consensus coordinator: on the active leader, this triggers dynamic voter addition or removal; on follower nodes, non-leader rejections are treated as expected behavior and logged at debug severity without raising errors.
+In the background, nodes maintain the live cluster membership list via a decentralized SWIM-style gossip protocol~\cite{das2002swim}, propagating joins, graceful departures, and peer failures within a few rounds without a central registry (\cref{fig:seq-gossip}). Whenever a node receives a \emph{join} or \emph{leave} event, it forwards the event to its local consensus layer: on the Leader, this dynamically updates the cluster's voting set (adding the new voter or removing one that departed cleanly); on Followers, the operation is ignored as expected behavior (logged at debug level only), because only the Leader can modify cluster configuration.
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.82\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        actor/.style={draw=gray!70!black, fill=gray!10, thick, rounded corners=3pt,
+                      minimum width=2.8cm, minimum height=0.8cm, align=center, font=\footnotesize\bfseries},
+        note/.style={draw=gray!60!black, fill=yellow!12, rounded corners=2pt,
+                     font=\scriptsize, align=center, inner sep=2.5pt}
+    ]
+        \draw[dashed, gray!65!black] (0.0, -0.42) -- (0.0, -3.15);
+        \draw[dashed, gray!65!black] (5.2, -0.42) -- (5.2, -3.15);
+        \draw[dashed, gray!65!black] (10.4, -0.42) -- (10.4, -3.15);
+
+        \node[actor, fill=orange!10, draw=orange!65!black] at (0.0, 0.0) {Leader\\ \scriptsize\normalfont(\texttt{node-1})};
+        \node[actor, fill=blue!8, draw=blue!60!black] at (5.2, 0.0) {Follower\\ \scriptsize\normalfont(\texttt{node-2})};
+        \node[actor, fill=teal!10, draw=teal!65!black] at (10.4, 0.0) {New node\\ \scriptsize\normalfont(\texttt{node-3})};
+
+        \draw[->, thick, teal!70!black] (10.4, -1.05) -- (0.0, -1.05)
+            node[pos=0.25, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {\texttt{Join}/\texttt{Leave} + \texttt{rpc\_addr} tag};
+        \draw[<->, dotted, very thick, teal!70!black] (0.0, -1.78) -- (5.2, -1.78)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {Gossip sync (SWIM)};
+        \draw[<->, dotted, very thick, teal!70!black] (5.2, -1.78) -- (10.4, -1.78)
+            node[midway, above=1pt, font=\scriptsize, fill=white, inner sep=1.5pt] {Gossip sync (SWIM)};
+
+        \node[note] at (0.0, -2.55) {Update Raft voters};
+        \node[note] at (5.2, -2.55) {Debug log only (not Leader)};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Decentralized membership propagation via gossip and Raft voter updates on the Leader only.}\label{fig:seq-gossip}
+\end{minipage}
+\end{center}
 
 \subsection{Behaviour}\label{behaviour}
 
+This section describes the distinction between stateful and stateless components, the consensus state machine, the lifecycle of each node, and concurrency management strategies.
+
+\paragraph{Stateful and Stateless Components.}
 \begin{itemize}
-    \item \textbf{Component Statefulness:} Storage segments, the consensus log/stable store, the Finite-State Machine, the gossip membership table, and the stream notification channel are \emph{stateful}. In contrast, transport authentication interceptors, ACL evaluators, the single-port TCP multiplexer, and the client picker's method classifier are \emph{stateless} (aside from the picker's atomic round-robin counter and cached peer list).
-
-    \item \textbf{Consensus State Machine:} Following Raft~\cite{ongaro2014raft}, each node operates in one of three states: \texttt{Follower}, \texttt{Candidate}, or \texttt{Leader}. Nodes start as followers expecting periodic heartbeats from the leader. Upon election timeout, a follower increments its logical \texttt{term}, becomes a candidate, votes for itself, and solicits votes from peers. Winning a majority promotes the candidate to leader, whereas observing any higher term immediately reverts a candidate or leader to follower.
-
-    \item \textbf{Lifecycle Pipeline and Idempotent Shutdown:} A dedicated node orchestrator initializes subsystems sequentially using a fail-fast setup pipeline (\emph{Observability} $\rightarrow$ \emph{TCP Multiplexer} $\rightarrow$ \emph{Replicated Log} $\rightarrow$ \emph{RPC Server} $\rightarrow$ \emph{WaitForLeader} when bootstrapping $\rightarrow$ \emph{Gossip Membership}) and tears them down in exact reverse order inside a mutex-guarded, idempotent shutdown routine (\emph{Leave Gossip} $\rightarrow$ \emph{GracefulStop RPC} $\rightarrow$ \emph{Close Consensus \& Storage} $\rightarrow$ \emph{Close Multiplexer} $\rightarrow$ \emph{Flush Telemetry}).
-
-    \item \textbf{Lost Wake-Up Prevention:} Streaming readers obtain a reference to the current notification channel \emph{before} attempting a local read; if a concurrent write closes that channel while the read is in flight, the subscriber immediately sees a closed channel instead of missing the notification and deadlocking.
+    \item \textbf{Stateful:} On the node side, persistent state is held by the User Log segments, the Consensus Store (replicated log, \emph{term}/vote metadata, and snapshots), and the Finite-State Machine; in-memory state is held by the gossip membership table and the stream notification channel. On the client side, the \emph{picker} keeps the updated peer list and an atomic counter for \emph{round-robin} balancing in memory.
+    \item \textbf{Stateless:} The single-port TCP multiplexer (it inspects only the first byte of each incoming connection to route it), the mTLS authentication interceptors (they extract the \emph{principal} from each call's certificate), and the ACL evaluator (it checks policies against subject and action without maintaining session state).
 \end{itemize}
+
+\paragraph{Consensus State Machine.}
+Following the Raft protocol~\cite{ongaro2014raft}, each cluster node is at any moment in one of three states: \texttt{Follower}, \texttt{Candidate}, or \texttt{Leader}. All nodes start as \texttt{Follower} and remain there as long as they receive periodic heartbeats from the Leader. If the \emph{election timeout} (randomized to avoid simultaneous stalemates) expires without receiving heartbeats, the node increments its logical \texttt{term}, transitions to \texttt{Candidate}, votes for itself, and requests votes from the other nodes. Upon reaching quorum, the candidate becomes \texttt{Leader}, starts heartbeats, and coordinates command replication deterministically applied by every node's Finite-State Machine. If a \texttt{Candidate} or \texttt{Leader} receives a message with a higher \texttt{term}, it immediately reverts to \texttt{Follower}.
+
+\paragraph{Node Lifecycle (Fail-Fast Startup and Idempotent Shutdown).}
+A dedicated node orchestrator initializes subsystems in an ordered \emph{fail-fast} sequence: (1) observability, (2) TCP multiplexer, (3) replicated log and consensus, (4) RPC server, (5) background demultiplexing, (6) waiting for Leader election on the \emph{bootstrap} node only (so it is ready to accept new nodes before exposing itself to the cluster), and (7) gossip membership. If any step fails, the orchestrator immediately shuts down already-initialized subsystems, preventing resource leaks.
+
+Shutdown executes in exact reverse order inside a mutex-guarded, \textbf{idempotent} procedure (safe to invoke multiple times without side effects): (1) graceful gossip leave so the node is removed from the cluster, (2) graceful stop of the RPC server waiting for in-flight requests to finish, (3) closing consensus and disk files, (4) closing the TCP multiplexer, and (5) final telemetry flush.
+
+\paragraph{Concurrency and Lost Wake-Up Prevention.}
+Concurrent access to the local log is coordinated by a read-write mutex allowing parallel reads while serializing writes and segment rotations, whereas client-side \emph{round-robin} balancing uses a \emph{lock-free} atomic counter. Finally, to prevent \emph{lost wake-ups} in streaming reads, each handler acquires a reference to the current notification channel \emph{before} attempting the local read: if a concurrent write closes that channel while the read is in progress, the consumer immediately observes the closed channel instead of missing the notification and blocking indefinitely.
 
 \subsection{Data and Consistency Issues}\label{data-and-consistency-issues}
 
 \begin{itemize}
-    \item \textbf{Segmented Persistence and Indexing:} Records are stored in sequential append-only binary files rather than a relational or general-purpose database, guaranteeing predictable disk throughput without query-parsing overhead. Splitting the log into bounded segments allows old segments to be compacted or truncated cleanly once snapshotted.
+    \item \textbf{Segmented Persistence and Indexing:} Data is stored in sequential \emph{append-only} binary files rather than a general-purpose database, yielding predictable write performance without query-parsing overhead. Partitioning into bounded segments also allows older data to be cleanly removed or compacted when a snapshot is generated.
 
-    \item \textbf{Dual-Log State Separation:} Decoupling the user log from Raft's internal log allows the RPC server to interact with both single-node and replicated logs through an identical interface, while clearly separating consensus commands from applied application state. User records leave consensus metadata fields zeroed, incurring zero serialization overhead under default-value omission rules.
+    \item \textbf{Dual-Log Separation:} Separating the User Log from the internal Consensus Store enables the RPC layer to operate behind the same interface in both single-node and replicated cluster modes. On user records, consensus metadata fields stay at their default zero values and incur no serialization overhead.
 
-    \item \textbf{Consistency Trade-Off:} Writes provide \textbf{strong (linearizable) consistency}, as an append is acknowledged only after majority quorum replication and deterministic FSM application. Conversely, reads executed against followers prioritize throughput under \textbf{eventual consistency}: immediately after a leader acknowledges a write, a follower read may lag briefly by one replication round-trip until the follower's FSM applies the committed entry.
+    \item \textbf{Consistency Model (Strong Writes, Eventual Reads):} Writes guarantee \textbf{strong (linearizable) consistency}: the Leader confirms a record to the client only after a majority of nodes has persisted it and deterministically applied it through their Finite-State Machine. Reads served by Followers instead prioritize scalability and low latency by adopting \textbf{eventual consistency}: immediately after a confirmed write, a Follower may trail briefly by one replication round-trip until it applies the newly committed entry.
 \end{itemize}
 
 \subsection{Fault-Tolerance}\label{fault-tolerance}
 
 \begin{itemize}
-    \item \textbf{Replication and Quorum Sizing:} Every write is replicated to a strict majority quorum, allowing an odd-sized cluster of $N$ nodes to tolerate $\lfloor(N-1)/2\rfloor$ crashes (e.g., 1 failure for $N=3$, 2 failures for $N=5$). Even-sized clusters add replication cost without improving fault tolerance (e.g., $N=4$ still tolerates only 1 failure because quorum rises to 3).
+    \item \textbf{Quorum Replication and Automatic Failover:} Because every acknowledged write is replicated to a strict majority of nodes, an odd-sized cluster of $N$ nodes tolerates up to $\lfloor(N-1)/2\rfloor$ simultaneous failures without data loss (e.g., 1 node down out of 3, 2 nodes down out of 5). If the Leader crashes, surviving nodes detect the missing heartbeats and automatically elect a new Leader using randomized timeouts that reduce the risk of \emph{split votes}.
 
-    \item \textbf{Heartbeats, Timeouts, and Unreachable Peers:} The leader sustains authority via periodic heartbeats; randomized election timeouts prevent repeated split votes during re-elections. Crucially, if a peer (including a former leader) crashes or disconnects after leaving no active leader to process its departure, the newly elected leader keeps dialing that unreachable voter rather than automatically evicting it. This intentional Raft safety rule prevents a transient network outage from triggering unsafe unilateral cluster shrinking or split-brain quorums.
+    \item \textbf{Handling Unreachable Peers:} If a node (including a former Leader) crashes abruptly without gracefully leaving the cluster, the new Leader keeps attempting to contact it periodically rather than unilaterally evicting it from the voting configuration. This is an intentional safety rule of Raft: it prevents a transient network disconnection from dangerously shrinking the cluster and allows the node to rejoin and catch up automatically once restarted.
 
-    \item \textbf{Snapshots, Compaction, and Idempotent Restart:} To prevent unbounded consensus log growth and accelerate recovery of lagging nodes, Raft periodically triggers a point-in-time snapshot over the user log's sequential multi-segment reader, truncates compacted Raft segments, and streams snapshots to recovering peers (\texttt{Restore}). Furthermore, because consensus expects the FSM to start empty on node restart and replays committed entries from the latest snapshot onward, each node clears its derived user log directory on startup while preserving its persistent consensus directory, guaranteeing idempotent recovery without duplicate records.
+    \item \textbf{Snapshots, Compaction, and Idempotent Restart:} To prevent the consensus log from growing unboundedly and to speed up recovery for severely lagging nodes, Raft periodically snapshots the User Log, truncates old consensus segments, and streams the snapshot to lagging peers for restoration (\texttt{Restore}). Moreover, because Raft replays committed entries since the latest snapshot onto the Finite-State Machine upon restart, each node clears its derived User Log directory on startup while preserving the Consensus Store as the source of truth: recovery is therefore idempotent and produces no duplicate records.
 \end{itemize}
 
 \subsection{Availability}\label{availability}
 
 \begin{itemize}
-    \item \textbf{Buffered I/O and Page-Cache Locality:} Rather than maintaining a complex external cache, writes pass through an in-memory buffered writer flushed automatically before reads, segment rotation, or shutdown, leveraging the operating system page cache for low-latency access to recent records.
+    \item \textbf{Buffered I/O and Page Cache:} Instead of introducing an external caching layer, store writes pass through an in-memory buffer flushed to disk before reads, segment rotation, or node shutdown. This reduces system calls and leverages the operating system \emph{page cache} to serve recent records with low latency.
 
-    \item \textbf{Client-Side Load Balancing:} Separating write and read paths allows reads to scale horizontally across all followers using an atomic, lock-free round-robin picker directly on the client, avoiding central proxy bottlenecks. If no followers are currently available (e.g., a single-node setup or degraded cluster), the picker transparently falls back to the leader so service continues uninterrupted.
+    \item \textbf{Client-Side Load Balancing and Fallback:} The client distributes reads in \emph{round-robin} across all Followers using a \emph{lock-free} atomic counter, scaling read load horizontally without depending on central proxies (which would introduce another \emph{single point of failure}). If no Followers are reachable (for instance, in a degraded cluster or single-node mode), the picker automatically routes reads to the Leader as well, keeping the service available.
 
-    \item \textbf{CAP Network Partition Behaviour:} Under the CAP theorem~\cite{gilbert2002cap}, the system explicitly chooses \textbf{CP (Consistency and Partition Tolerance)}. During a network partition, only the partition holding a strict majority of voters can elect a leader and commit new writes. Any minority partition (including an isolated former leader) cannot reach quorum and rejects write attempts with consensus/timeout errors, preserving global log integrity against split-brain divergence.
+    \item \textbf{CAP Theorem Choice (CP):} Under network partitions, according to the CAP theorem~\cite{gilbert2002cap}, the system explicitly favors \textbf{Consistency and Partition Tolerance (CP)}. Only the partition holding a strict majority of nodes can elect a Leader and accept new writes; any minority partition (even if it includes the isolated former Leader) cannot reach quorum and rejects writes, sacrificing local availability to prevent \emph{split-brain} divergence.
 \end{itemize}
 
 \subsection{Security}\label{security}
 
 \begin{itemize}
-    \item \textbf{Two-Way Mutual TLS Authentication:} Every networked channel---both external client-to-server RPCs and internal node-to-node consensus streams---requires mutually verified X.509 certificates signed by a private Certificate Authority. Each cluster node holds both a server certificate for accepting incoming connections and a peer client identity for authenticating outgoing consensus dials to sibling nodes.
+    \item \textbf{Bidirectional Mutual TLS Authentication:} Every network channel (both external client-server RPCs and internal node-to-node consensus streams) requires mutually verified X.509 certificates signed by a private Certificate Authority. Each cluster node holds both a server certificate to accept incoming connections and a peer client identity to authenticate outgoing Raft connections to sibling nodes.
 
-    \item \textbf{Role-Based Authorization (ACL):} Transport-layer authentication interceptors extract the verified client Common Name (\texttt{CN}) from the TLS peer state and attach it to the request context. Server RPC handlers enforce a default-deny ACL policy mapping \texttt{root} to both \texttt{produce} and \texttt{consume}, and \texttt{reader} strictly to \texttt{consume}.
+    \item \textbf{Role-Based Authorization (ACL):} Transport-level authentication interceptors extract the verified client \emph{Common Name} (\texttt{CN}) from the TLS peer state and attach it to the request context. Server-side RPC handlers enforce a \emph{default-deny} ACL policy granting \texttt{root} both \texttt{produce} and \texttt{consume}, and \texttt{reader} strictly \texttt{consume}.
 
-    \item \textbf{Transport Encryption and Pre-TLS Multiplexing:} All payload and consensus traffic is encrypted in transit using TLS~1.2+~\cite{rfc8446}. Serving both RPC and consensus traffic over one TCP port introduces a subtle challenge: both protocols initiate TLS with identical \texttt{ClientHello} (\texttt{0x16}) bytes, yet the RPC server must own its TLS handshake to inspect client certificates for ACL enforcement. Following RFC~7983~\cite{rfc7983} (which reserves initial bytes $0\text{--}19$ for protocol multiplexing), internal peer consensus dials transmit a single unencrypted magic byte (\texttt{0x01}) before upgrading the socket to mTLS, enabling clean pre-TLS demultiplexing without weakening transport security.
+    \item \textbf{Transport Encryption and Pre-TLS Multiplexing:} All application and consensus traffic is encrypted in transit using TLS~1.2+~\cite{rfc8446}. Serving both RPC and consensus traffic over the same TCP port introduces a subtle challenge: both protocols initiate TLS with identical \texttt{ClientHello} (\texttt{0x16}) bytes, yet the RPC server must own its TLS handshake to inspect client certificates for ACL checks. Following RFC~7983~\cite{rfc7983} (which reserves initial bytes $0\text{--}19$ for protocol multiplexing), internal peer consensus connections send a single plaintext \emph{magic byte} (\texttt{0x01}) before upgrading the socket to mTLS, enabling clean pre-TLS demultiplexing without weakening transport security.
 \end{itemize}
 
 \section{Implementation}\label{implementation}
 
 This section documents the concrete implementation and technological choices of the system, following the incremental progression from local disk persistence up to distributed consensus, client-side routing, and containerization.
 
-\subsection{Local Segmented Commit Log (\texttt{log/})}\label{impl-log}
+\subsection{Local Segmented Commit Log}\label{impl-log}
 
-Work in progress.
+At the foundation of every node is a local persistence engine designed as an \emph{append-only} binary \emph{commit log}. Records are never modified in place; they are strictly appended at the tail to exploit fast sequential disk writes.
 
-\subsection{Protocol Buffers and gRPC Service (\texttt{api/v1/} and \texttt{grpc/})}\label{impl-grpc}
+To prevent the log from growing into a single unmanageable file, data is split into \textbf{segments} with a configurable maximum size. Each segment covers a contiguous offset range starting from its \emph{base offset} and consists of a pair of files on disk:
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Data file (\texttt{.store}):} Holds serialized records appended sequentially. Each record is prefixed with a fixed 8-byte header encoding its length, allowing exact retrieval of arbitrarily sized payloads. Writes pass through an in-memory buffer to reduce system calls, automatically flushed before reads and on close.
+    \item \textbf{Index file (\texttt{.index}):} Maps each relative offset to the exact byte position of its corresponding record in the \texttt{.store} file. Every index entry has a fixed size of 12 bytes (4 bytes for the relative offset and 8 bytes for the store position): this allows computing the entry offset directly ($\text{offset}_{\text{rel}} \times 12$) and retrieving any record in constant time $O(1)$ without scanning the file.
+\end{itemize}
 
-\subsection{Security: Private CA, mTLS, and Casbin ACL (\texttt{security/})}\label{impl-security}
+The \textbf{Log} component coordinates the ordered list of all segments: it always routes new writes to the active segment (automatically opening a new one once the maximum size threshold is reached), directs reads to the segment containing the requested offset, and removes older segments after snapshot compaction. Concurrent access allows parallel reads while serializing writes. The overall layout is depicted in \cref{fig:log-segments}.
 
-Work in progress.
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.92\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        seg/.style={draw=blue!60!black, fill=blue!7, thick, rounded corners=2pt,
+                    minimum width=3.1cm, minimum height=0.8cm, align=center, font=\footnotesize},
+        idx/.style={draw=teal!65!black, fill=teal!8, thick,
+                    minimum width=4.0cm, minimum height=0.68cm, align=center, font=\scriptsize},
+        sto/.style={draw=orange!65!black, fill=orange!10, thick,
+                    minimum width=4.8cm, minimum height=0.68cm, align=center, font=\scriptsize}
+    ]
+        \node[font=\footnotesize\bfseries, anchor=west] at (-0.2, 4.15) {Log on disk (sequence of segments)};
+        \node[seg] (s0) at (1.6, 3.35) {\textbf{Segment 0}\\ \scriptsize offset 0..99};
+        \node[seg] (s1) at (5.3, 3.35) {\textbf{Segment 1}\\ \scriptsize offset 100..199};
+        \node[seg, fill=blue!16] (s2) at (9.0, 3.35) {\textbf{Active segment}\\ \scriptsize offset 200..};
+        \draw[->, thick, gray!70!black] (s0.east) -- (s1.west);
+        \draw[->, thick, gray!70!black] (s1.east) -- (s2.west);
 
-\subsection{Observability: Structured Logs, Metrics, and Traces (\texttt{observability/})}\label{impl-observability}
+        \draw[dashed, gray!65!black] (s1.south west) -- (-0.2, 2.40);
+        \draw[dashed, gray!65!black] (s1.south east) -- (10.8, 2.40);
 
-Work in progress.
+        \draw[draw=gray!55!black, fill=gray!3, rounded corners=3pt] (-0.3, -0.35) rectangle (10.9, 2.40);
 
-\subsection{Service Discovery and Node Lifecycle (\texttt{discovery/} and \texttt{nodemanager/})}\label{impl-discovery}
+        \node[font=\scriptsize\bfseries, text=teal!65!black] at (2.2, 2.05) {\texttt{.index} file (fixed 12 bytes)};
+        \node[idx] (i0) at (2.2, 1.40) {rel.\ offset \texttt{0} \;\textbar\; pos.\ \texttt{0}};
+        \node[idx] (i1) at (2.2, 0.72) {rel.\ offset \texttt{1} \;\textbar\; pos.\ \texttt{24}};
+        \node[idx] (i2) at (2.2, 0.04) {rel.\ offset \texttt{2} \;\textbar\; pos.\ \texttt{61}};
 
-Work in progress.
+        \node[font=\scriptsize\bfseries, text=orange!70!black] at (8.0, 2.05) {\texttt{.store} file (variable length)};
+        \node[sto] (r0) at (8.0, 1.40) {\texttt{[8B length]} \;\textbar\; Record 0};
+        \node[sto] (r1) at (8.0, 0.72) {\texttt{[8B length]} \;\textbar\; Record 1};
+        \node[sto] (r2) at (8.0, 0.04) {\texttt{[8B length]} \;\textbar\; Record 2};
 
-\subsection{Raft Consensus and Port Multiplexing (\texttt{log/distributed.go})}\label{impl-raft}
+        \draw[->, thick, teal!70!black] (i0.east) -- (r0.west) node[midway, above, font=\tiny] {byte 0};
+        \draw[->, thick, teal!70!black] (i1.east) -- (r1.west) node[midway, above, font=\tiny] {byte 24};
+        \draw[->, thick, teal!70!black] (i2.east) -- (r2.west) node[midway, above, font=\tiny] {byte 61};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Structure of the segmented commit log: each segment pairs a fixed-size index file (\texttt{.index}) with a sequential data file (\texttt{.store}) to guarantee $O(1)$ lookups.}\label{fig:log-segments}
+\end{minipage}
+\end{center}
 
-Work in progress.
+\subsection{Protocol Buffers and gRPC Service}\label{impl-grpc}
 
-\subsection{Client-Side Discovery and Load Balancing (\texttt{loadbalance/})}\label{impl-loadbalance}
+Client-server communication is built on \textbf{Protocol Buffers} (\texttt{proto3}) and \textbf{gRPC}. Choosing this combination addresses three concrete requirements of a distributed service:
 
-Work in progress.
+\begin{itemize}
+    \item \textbf{Strongly typed contract and binary serialization:} The schema uniquely defines both the data (the \texttt{Record} message with offset, binary payload, and consensus metadata) and the exposed services. Compared to text formats such as JSON, Protocol Buffers binary serialization substantially reduces bandwidth usage and encoding/decoding overhead, and is used consistently across both network transit and disk persistence.
+    \item \textbf{HTTP/2 transport and native streaming:} gRPC leverages HTTP/2 to multiplex multiple concurrent calls over a single TCP connection and supports classic request-response (unary) calls alongside continuous real-time streams (server-side and bidirectional streaming) within the same service.
+    \item \textbf{Decoupling and cross-cutting pipeline:} The gRPC server depends on abstract interfaces rather than a concrete log implementation, so the exact same API layer operates identically in both single-node and replicated cluster modes. Furthermore, gRPC interceptors uniformly enforce TLS authentication, ACL permission checks, and log/metric/trace collection before requests reach storage.
+\end{itemize}
 
-\subsection{Interactive CLI and Headless Mode (\texttt{cli/} and \texttt{main.go})}\label{impl-cli}
+The five operations exposed by the \texttt{Log} service are summarized in \cref{tab:grpc-ops}. For read streaming (\texttt{ConsumeStream}), when a client catches up with the latest available record, the server avoids busy-polling loops by suspending the connection on an internal signal woken upon new writes. When a non-existent offset is requested, the server returns a typed gRPC error (\texttt{OutOfRange}) that clients can handle cleanly.
 
-Work in progress.
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \small
+    \setlength{\tabcolsep}{5pt}
+    \begin{tabular}{llll}
+        \hline
+        \textbf{RPC Operation} & \textbf{Mode} & \textbf{Purpose} & \textbf{ACL Role} \\
+        \hline
+        \texttt{Produce} & Unary & Writes a record and returns its offset & \texttt{root} \\
+        \texttt{Consume} & Unary & Reads a record by offset & \texttt{root}, \texttt{reader} \\
+        \texttt{ProduceStream} & Bidir.\ stream & Continuous stream of record writes & \texttt{root} \\
+        \texttt{ConsumeStream} & Server stream & Continuous reads starting at an offset & \texttt{root}, \texttt{reader} \\
+        \texttt{GetServers} & Unary & Lists cluster nodes and the Leader & authenticated \\
+        \hline
+    \end{tabular}
+    \captionof{table}{Operations exposed by the gRPC \texttt{Log} service with communication modes and required permissions.}\label{tab:grpc-ops}
+\end{minipage}
+\end{center}
+
+\subsection{Security: Private CA, mTLS, and Access Control (ACL)}\label{impl-security}
+
+Because both application payloads and inter-node coordination messages traverse the network, security is enforced across three complementary layers: identity management via a private PKI, transport encryption with mutual authentication, and role-based access control.
+
+\begin{itemize}
+    \item \textbf{Private Certificate Authority (CA) with CFSSL:} Prior to starting the system, a dedicated local CA is generated to sign all X.509 certificates in the cluster: a server certificate (including \emph{Subject Alternative Names} for both local loopback addresses and container hostnames \texttt{node-1}, \texttt{node-2}, and \texttt{node-3}) and distinct client certificates per role (\texttt{root} and \texttt{reader}). Every cluster node uses both the server certificate to accept incoming connections and a peer identity to authenticate itself toward sibling nodes.
+
+    \item \textbf{Encryption and bidirectional authentication (mTLS):} All network channels (client-server gRPC and inter-node Raft communication) enforce mutual TLS (\emph{mTLS}). Unlike conventional TLS where only the client verifies the server's identity, both endpoints verify that the peer's certificate is signed by the shared private CA. Plaintext connections or connections lacking a client certificate are rejected directly during the TLS handshake.
+
+    \item \textbf{Role-based authorization with Casbin (ACL):} Once the mTLS handshake succeeds, the server extracts the caller's identity from the verified certificate's \emph{Common Name} (\texttt{CN}) field and evaluates it through \textbf{Casbin} under a \emph{default-deny} policy: the \texttt{root} role is authorized for both writes (\texttt{produce}) and reads (\texttt{consume}), the \texttt{reader} role is limited to reads only, and any operation not explicitly granted is blocked with a \texttt{PermissionDenied} error.
+\end{itemize}
+
+The full flow from certificate issuance to runtime authorization checks is illustrated in \cref{fig:security-flow}.
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.94\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        stepbox/.style={draw, thick, rounded corners=3pt,
+                        minimum height=1.15cm, align=center, font=\footnotesize},
+        outbox/.style={draw, thick, rounded corners=3pt,
+                       minimum height=0.95cm, align=center, font=\scriptsize}
+    ]
+        \node[draw=gray!65!black, dashed, thick, rounded corners=3pt,
+              fill=gray!8, minimum width=5.4cm, minimum height=0.95cm,
+              align=center, font=\footnotesize] (ca) at (1.8, 2.05)
+            {\textbf{Private CA (CFSSL, offline)} \\ \scriptsize signs X.509 certs (\texttt{server}, \texttt{root}, \texttt{reader})};
+
+        \node[stepbox, fill=gray!10, draw=gray!65!black, minimum width=2.4cm] (c) at (0.0, 0.0)
+            {\textbf{Client} \\ \scriptsize presents X.509 cert};
+
+        \node[stepbox, fill=blue!8, draw=blue!60!black, minimum width=2.7cm] (tls) at (3.6, 0.0)
+            {\textbf{mTLS Handshake} \\ \scriptsize verifies CA on \\ \scriptsize both endpoints};
+
+        \node[stepbox, fill=teal!8, draw=teal!60!black, minimum width=2.6cm] (id) at (7.3, 0.0)
+            {\textbf{TLS Identity} \\ \scriptsize extracts \texttt{CN} \\ \scriptsize (\texttt{root} / \texttt{reader})};
+
+        \node[stepbox, fill=orange!10, draw=orange!65!black, minimum width=2.9cm] (acl) at (11.1, 0.0)
+            {\textbf{Casbin ACL} \\ \scriptsize \emph{default-deny} policy \\ \scriptsize on (role, action)};
+
+        \draw[->, dashed, gray!65!black, thick] (ca.south west) -- (c.north);
+        \draw[->, dashed, gray!65!black, thick] (ca.south east) -- (tls.north);
+
+        \draw[->, thick] (c.east) -- (tls.west);
+        \draw[->, thick] (tls.east) -- (id.west) node[midway, above, font=\scriptsize] {valid};
+        \draw[->, thick] (id.east) -- (acl.west);
+
+        \node[outbox, fill=red!8, draw=red!60!black, minimum width=3.1cm] (err1) at (3.6, -1.85)
+            {\textbf{Connection rejected} \\ missing or untrusted cert};
+
+        \node[outbox, fill=red!8, draw=red!60!black, minimum width=2.8cm] (err2) at (9.4, -1.85)
+            {\textbf{\texttt{PermissionDenied}} \\ e.g., \texttt{reader} on \texttt{Produce}};
+
+        \node[outbox, fill=green!8, draw=green!55!black, minimum width=2.7cm] (ok) at (12.8, -1.85)
+            {\textbf{RPC allowed} \\ \texttt{root} R/W, \texttt{reader} R};
+
+        \draw[->, thick, red!65!black] (tls.south) -- (err1.north)
+            node[midway, right, font=\scriptsize] {invalid};
+        \draw[->, thick, red!65!black] (acl.south west) -- (err2.north)
+            node[midway, left, font=\scriptsize] {denied};
+        \draw[->, thick, green!55!black] (acl.south east) -- (ok.north)
+            node[midway, right, font=\scriptsize] {allowed};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{End-to-end security flow: offline certificate issuance by the private CA, bidirectional mTLS verification, and role-based authorization with Casbin.}\label{fig:security-flow}
+\end{minipage}
+\end{center}
+
+\subsection{Observability: Structured Logs, Metrics, and Traces}\label{impl-observability}
+
+In a distributed system it is essential to reconstruct what happens on individual nodes during writes, security rejections, or leadership changes. The system therefore implements the three pillars of observability with a modern Go stack (updating the older libraries used in the reference book):
+
+\begin{itemize}
+    \item \textbf{Structured JSON logs (\texttt{log/slog}):} Each node records operational events (startup, RPC requests, authentication or authorization errors, membership events) as structured JSON in a dedicated file (\texttt{server.log}), facilitating inspection and automated filtering.
+    \item \textbf{Metrics (OpenTelemetry):} Through gRPC instrumentation (\texttt{otelgrpc}), each node periodically collects traffic and latency metrics and writes them in structured format to \texttt{metrics.log}.
+    \item \textbf{Distributed traces (OpenTelemetry):} Every RPC operation generates tracing \emph{spans} stored in \texttt{traces.log}, enabling analysis of time spent across individual calls.
+\end{itemize}
+
+Each node writes its three files to an isolated directory (e.g., \texttt{observability/output/node-1/}) and cleanly flushes telemetry buffers during shutdown to avoid losing the final recorded events.
+
+\subsection{Service Discovery and Node Lifecycle}\label{impl-discovery}
+
+To form a cluster without introducing an external central registry, nodes combine a peer-to-peer membership layer powered by \textbf{HashiCorp Serf} with a unified per-node lifecycle orchestrator (\textbf{NodeManager}).
+
+\begin{itemize}
+    \item \textbf{Decentralized discovery with Serf:} Each node opens a dedicated port for the gossip protocol (based on SWIM~\cite{das2002swim}) and advertises its RPC port address among its metadata (\emph{tags}). When a new node joins an existing \emph{seed} address, its presence automatically propagates across the cluster; graceful leaves and failures are detected in the same way. Join and leave events are forwarded to the consensus layer so the Leader dynamically updates the cluster's voting set.
+    \item \textbf{Lifecycle orchestration (\texttt{NodeManager}):} Node startup follows an ordered \emph{fail-fast} sequence: it initializes observability, the TCP multiplexer, the Raft-replicated log, the gRPC server, and finally Serf membership; on the initial \emph{bootstrap} node only, the orchestrator waits for Leader election to complete before opening gossip, preventing followers from trying to join before the cluster is ready. If any step fails, already-opened resources are automatically closed. On shutdown, the procedure is idempotent and tears down all components in exact reverse order (\cref{fig:node-lifecycle}).
+\end{itemize}
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.94\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        stage/.style={draw, thick, rounded corners=3pt,
+                      minimum width=2.2cm, minimum height=1.0cm,
+                      align=center, font=\scriptsize\bfseries}
+    ]
+        \node[stage, fill=gray!10, draw=gray!65!black] (s1) at (0.0, 0.0) {1.\ Observability};
+        \node[stage, fill=teal!8, draw=teal!60!black] (s2) at (2.7, 0.0) {2.\ TCP Mux \\ (\texttt{cmux})};
+        \node[stage, fill=orange!10, draw=orange!65!black] (s3) at (5.4, 0.0) {3.\ Raft and \\ Commit Log};
+        \node[stage, fill=blue!8, draw=blue!60!black] (s4) at (8.1, 0.0) {4.\ gRPC Server \\ (mTLS + ACL)};
+        \node[stage, fill=green!8, draw=green!55!black] (s5) at (10.8, 0.0) {5.\ Serf \\ Gossip};
+
+        \draw[->, thick, gray!70!black] (s1.east) -- (s2.west);
+        \draw[->, thick, gray!70!black] (s2.east) -- (s3.west);
+        \draw[->, thick, gray!70!black] (s3.east) -- (s4.west);
+        \draw[->, thick, gray!70!black] (s4.east) -- (s5.west);
+
+        \draw[->, very thick, teal!70!black] (-1.0, 1.05) -- (11.8, 1.05)
+            node[midway, above, font=\scriptsize\bfseries, text=teal!70!black]
+            {Ordered \emph{fail-fast} startup (bootstrap node waits for Leader before Serf)};
+
+        \draw[->, very thick, red!65!black] (11.8, -1.05) -- (-1.0, -1.05)
+            node[midway, below, font=\scriptsize\bfseries, text=red!65!black]
+            {Idempotent reverse-order shutdown (Leave $\rightarrow$ GracefulStop $\rightarrow$ Close $\rightarrow$ Flush)};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Ordered \emph{fail-fast} initialization and reverse-order shutdown sequence orchestrated by the \texttt{NodeManager}.}\label{fig:node-lifecycle}
+\end{minipage}
+\end{center}
+
+\subsection{Raft Consensus and Single-Port Multiplexing}\label{impl-raft}
+
+Log replication and automatic Leader election are handled by \textbf{HashiCorp Raft}~\cite{ongaro2014raft}, embedded directly inside each node executable without external coordination services.
+
+\begin{itemize}
+    \item \textbf{Raft persistence components and Dual-Log layout:} Each node combines three persistent stores under its \texttt{raft/} directory: the internal consensus log (reusing the same segmented commit log described in \cref{impl-log}), a \emph{stable store} backed by \textbf{BoltDB} to durably persist the current \emph{term} and vote cast during elections, and a file-based \emph{snapshot store} to periodically compact the log and accelerate recovery of lagging nodes. Once a write reaches quorum, every node deterministically applies it via its Finite-State Machine (FSM) to the local User Log (\texttt{log/}). Upon node restart, the derived User Log directory is cleared while the Raft store stays intact, so automatic FSM \emph{replay} reconstructs state without duplicating offsets.
+
+    \item \textbf{Single-port multiplexing with \texttt{cmux}:} To keep infrastructure minimal, each node accepts both client gRPC calls and internal Raft connections on the same TCP port using \textbf{cmux}. Since both protocols use mTLS and therefore begin with the same TLS header, outgoing Raft connections prepend a single plaintext \emph{magic byte} (\texttt{0x01}, within the range reserved for multiplexing by RFC~7983~\cite{rfc7983}) prior to the TLS handshake. When a connection arrives, \texttt{cmux} inspects the first byte and routes the stream to either the Raft transport or the gRPC server.
+\end{itemize}
+
+\subsection{Client-Side Discovery and Load Balancing}\label{impl-loadbalance}
+
+To avoid requiring clients to know in advance which node is the Leader or depend on a central load balancer, the system leverages gRPC's extensible \textbf{Resolver} and \textbf{Picker} mechanisms, registered under the custom \texttt{proglog:///} scheme.
+
+\begin{itemize}
+    \item \textbf{Resolver (topology discovery):} When a client connects to a target such as \texttt{proglog:///node-2:8081} (even pointing to a Follower), the Resolver calls \texttt{GetServers} on that \emph{seed} node, obtains the full list of cluster members with each node's \texttt{is\_leader} flag, and passes it to gRPC, which opens direct connections to every node.
+    \item \textbf{Picker (intelligent routing):} Given the ready subconnections, the Picker separates the Leader from Followers and inspects each RPC's method name before dispatch (\cref{fig:client-routing}): all writes (\texttt{Produce}, \texttt{ProduceStream}) are always directed to the Leader, while reads (\texttt{Consume}, \texttt{ConsumeStream}) are distributed in \emph{round-robin} across Followers via a \emph{lock-free} atomic counter. If no Followers are available, the Picker automatically falls back to routing reads to the Leader to maintain service continuity.
+\end{itemize}
+
+\begin{center}
+\begin{minipage}{\linewidth}
+    \centering
+    \resizebox{0.94\linewidth}{!}{%
+    \begin{tikzpicture}[
+        >=Stealth,
+        cbox/.style={draw, thick, rounded corners=3pt,
+                     minimum height=1.1cm, align=center, font=\footnotesize},
+        nbox/.style={draw, thick, rounded corners=3pt,
+                     minimum width=3.0cm, minimum height=0.82cm,
+                     align=center, font=\footnotesize}
+    ]
+        \node[cbox, fill=gray!10, draw=gray!65!black, minimum width=2.6cm] (cl) at (0.0, 0.0)
+            {\textbf{gRPC Client} \\ \scriptsize \texttt{proglog:///seed}};
+
+        \node[cbox, fill=teal!8, draw=teal!60!black, minimum width=2.9cm] (res) at (4.1, 0.0)
+            {\textbf{Resolver} \\ \scriptsize calls \texttt{GetServers()}};
+
+        \node[cbox, fill=yellow!14, draw=orange!65!black, minimum width=2.8cm] (pick) at (8.8, 0.0)
+            {\textbf{Picker} \\ \scriptsize Leader / Follower};
+
+        \node[nbox, fill=orange!10, draw=orange!65!black] (n1) at (14.4, 1.45)
+            {\textbf{node-1 (Leader)}};
+        \node[nbox, fill=blue!8, draw=blue!60!black] (n2) at (14.4, 0.0)
+            {\textbf{node-2 (Follower)}};
+        \node[nbox, fill=blue!8, draw=blue!60!black] (n3) at (14.4, -1.45)
+            {\textbf{node-3 (Follower)}};
+
+        \draw[->, thick] (cl.east) -- (res.west);
+        \draw[->, thick] (res.east) -- (pick.west) node[midway, above, font=\scriptsize] {topology};
+
+        \draw[->, thick, orange!75!black] (pick.east) -- (n1.west)
+            node[pos=0.55, above, sloped, font=\scriptsize, text=orange!75!black] {\texttt{Produce}};
+        \draw[->, thick, blue!70!black] (pick.east) -- (n2.west)
+            node[midway, above, font=\scriptsize, text=blue!70!black] {\texttt{Consume}};
+        \draw[->, thick, blue!70!black] (pick.east) -- (n3.west)
+            node[pos=0.58, below, sloped, font=\scriptsize, text=blue!70!black] {\texttt{Consume} (RR)};
+    \end{tikzpicture}%
+    }
+    \captionof{figure}{Client-side discovery and load balancing: the Resolver discovers cluster nodes via \texttt{GetServers} and the Picker routes writes to the Leader and reads in round-robin across Followers.}\label{fig:client-routing}
+\end{minipage}
+\end{center}
+
+\subsection{Interactive CLI and Headless Mode}\label{impl-cli}
+
+The entire application is packaged into a single binary that automatically selects its startup mode based on the execution environment:
+
+\begin{itemize}
+    \item \textbf{Interactive CLI mode:} When launched from a terminal without container configuration, it displays a menu-driven interactive interface (built with \texttt{charmbracelet/huh}) allowing users both to start individual cluster nodes via preconfigured presets and to use the interactive client to exercise all operations (\texttt{GetServers}, \texttt{Produce}, \texttt{Consume}, continuous streaming) and switch security profiles (\texttt{root}, \texttt{reader}, \texttt{no-client-cert}, \texttt{insecure}) at runtime.
+    \item \textbf{Headless container mode:} When configured via environment variables (as in the Docker Compose deployment described in \cref{deployment}), the same binary starts the cluster node directly without an interactive menu and listens for OS signals (\texttt{SIGINT}/\texttt{SIGTERM}) to trigger clean, idempotent node shutdown.
+\end{itemize}
+
+\newpage
 
 \section{Validation}\label{validation}
 
-System correctness and fault tolerance were validated through a two-tier strategy combining automated Go unit and integration tests (executed with the Go race detector enabled) with manual end-to-end acceptance and fault-injection scenarios across real multi-container deployments.
+System correctness and fault tolerance were validated by combining an automated Go test suite (run with the \emph{race detector} enabled) with manual \emph{end-to-end} acceptance and \emph{fault-injection} scenarios both locally and on Docker Compose.
 
 \subsection{Automatic Testing}\label{automatic-testing}
 
-Automated tests rely exclusively on Go's standard \texttt{testing} package with zero third-party assertion frameworks, using \texttt{t.TempDir()}, \texttt{t.Cleanup()}, and ephemeral loopback TCP listeners (\texttt{127.0.0.1:0}) to remain deterministic and isolated. All suites run under the Go race detector via a single \texttt{Makefile} target:
+Automated tests use Go's standard testing library in isolated temporary directories and on ephemeral local ports, making them fully deterministic and reproducible via a single command:
 
 \begin{lstlisting}[language=bash]
 make test   # runs: go test -race ./...
 \end{lstlisting}
 
-In addition to runtime tests, every package passes static verification (\texttt{go build ./...} and \texttt{go vet ./...}), compile-time interface assertions (\texttt{var \_ Interface = (*Impl)(nil)}), and cryptographic verification of the generated X.509 PKI chain (\texttt{openssl verify}).
+All 11 tests in the suite pass under the \emph{race detector} with zero \emph{data races}, alongside Go compiler static checks and cryptographic verification of the generated certificate chain (\texttt{openssl verify}).
 
-\paragraph{Unit Testing}
-
-\begin{itemize}
-    \item \textbf{Local Segmented Storage (\texttt{log/log\_test.go}):} Covers Functional Requirement~1 and Non-Functional Requirement~4 from \cref{requirements}. Five unit tests validate core storage invariants and corner cases: \texttt{TestLogAppendRead} checks sequential offset assignment and byte-exact recovery; \texttt{TestLogOutOfRangeErr} verifies that reading beyond the log returns a typed \texttt{ErrOffsetOutOfRange}; \texttt{TestLogInitExisting} closes and reopens a populated log from disk, verifying index recovery (\texttt{LowestOffset} and \texttt{HighestOffset}); \texttt{TestLogSegmentRotationAndTruncate} forces multiple segment rollovers under a 32-byte limit, truncates older segments, and confirms deleted offsets fail while newer ones stay readable; and \texttt{TestLogReader} verifies multi-segment sequential streaming via \texttt{Reader()}.
-
-    \item \textbf{RBAC Authorization (\texttt{security/authorizer\_test.go}):} Covers Functional Requirement~5. \texttt{TestAuthorizerRBAC} uses Go's idiomatic table-driven pattern (\texttt{[]struct\{...\}}) to verify Casbin enforcement against the configured policy files: \texttt{root} is granted both \texttt{produce} and \texttt{consume}, \texttt{reader} is allowed \texttt{consume} but denied \texttt{produce} with gRPC \texttt{codes.PermissionDenied}, and unknown subjects fail closed under default-deny.
-
-    \item \textbf{Client-Side Load-Balancing Picker (\texttt{loadbalance/loadbalance\_test.go}):} Covers Functional Requirement~4 and Non-Functional Requirement~3. \texttt{TestPickerNoSubConnAvailable} ensures the picker returns \texttt{ErrNoSubConnAvailable} before server discovery completes; \texttt{TestPickerProducesToLeader} confirms all consecutive write RPCs route exclusively to the leader subconnection; and \texttt{TestPickerConsumesFromFollowersRoundRobin} verifies exact balanced round-robin distribution across follower subconnections without ever targeting the leader.
-\end{itemize}
-
-\paragraph{Integration Testing}
+\paragraph{Unit Tests}
 
 \begin{itemize}
-    \item \textbf{Multi-Node Raft Consensus Cluster (\texttt{log/distributed\_test.go}):} Covers Functional Requirements~2--3 and Non-Functional Requirements~1--2. \texttt{TestDistributedLogMultipleNodes} spins up a live 3-node Raft cluster (\texttt{node-0}, \texttt{node-1}, \texttt{node-2}) on ephemeral ports with shortened election timeouts, bootstraps \texttt{node-0}, dynamically joins \texttt{node-1} and \texttt{node-2} via \texttt{Join()}, and asserts that \texttt{GetServers()} reports all three servers with a single leader. It then appends records to the leader, waits for quorum replication across all three nodes, removes \texttt{node-1} via \texttt{Leave()}, and verifies that subsequent writes replicate to \texttt{node-2} while \texttt{node-1} stops receiving new entries.
+    \item \textbf{Local Segmented Storage (\texttt{log/}):} Five unit tests cover the persistence and efficiency requirements in \cref{requirements}: exact write and read by offset, typed \emph{out-of-range} error handling, reopening an existing log from disk with index recovery, multiple segment rotations with truncation of older segments, and sequential multi-segment reading for snapshots.
 
-    \item \textbf{gRPC Topology Resolution (\texttt{loadbalance/loadbalance\_test.go}):} Covers Functional Requirement~4. \texttt{TestResolver} starts a live gRPC server exposing \texttt{GetServers()} over loopback TCP, invokes \texttt{Resolver.Build()} and \texttt{ResolveNow()}, and asserts that the client connection state updates with all server addresses carrying accurate \texttt{is\_leader} attributes.
+    \item \textbf{RBAC Authorization (\texttt{security/}):} Verifies Casbin policy enforcement across configured roles: \texttt{root} is allowed both \texttt{produce} and \texttt{consume}, \texttt{reader} can only read and is rejected on \texttt{produce} with \texttt{PermissionDenied}, and unknown subjects are always blocked under \emph{default-deny}.
+
+    \item \textbf{Load-Balancing Picker (\texttt{loadbalance/}):} Verifies client-side routing across three scenarios: controlled error before discovery completes, exclusive routing of all writes to the Leader, and balanced \emph{round-robin} read distribution across Followers.
 \end{itemize}
 
-All 11 automated tests pass under \texttt{go test -race -v ./...} with zero data races detected.
+\paragraph{Integration Tests}
 
-\subsection{Acceptance test}\label{acceptance-test}
+\begin{itemize}
+    \item \textbf{Multi-Node Raft Cluster (\texttt{log/}):} Launches a real 3-node Raft cluster, checks Leader election and dynamic Follower addition via \texttt{GetServers}, verifies quorum replication of records written on the Leader across all replicas, and confirms that a removed node stops receiving new entries while remaining nodes continue replicating properly.
 
-While storage invariants, Casbin policies, client routing, and Raft replication are covered automatically, end-to-end usability, live container orchestration, and interactive fault-injection scenarios were validated manually in both a 4-terminal local setup (\texttt{go run .}) and the Docker Compose cluster (\cref{deploy-docker}).
+    \item \textbf{gRPC Resolver (\texttt{loadbalance/}):} Starts a real gRPC server exposing \texttt{GetServers}, executes client-side topology resolution, and verifies that all node addresses and their \texttt{is\_leader} flags propagate accurately to the client connection.
+\end{itemize}
 
-\paragraph{What Was Tested Manually}
+\subsection{Acceptance Testing}\label{acceptance-test}
+
+\emph{End-to-end} usability, live container orchestration, and interactive failure scenarios were validated manually both locally across multiple terminals (\texttt{go run .}) and via Docker Compose (\cref{deploy-docker}).
+
+\paragraph{Manually verified scenarios}
 
 \begin{enumerate}
-    \item \textbf{Cluster Bootstrap and Topology Discovery:} Launched \texttt{node-1} (bootstrap), \texttt{node-2}, and \texttt{node-3}; observed Serf gossip \texttt{EventMemberJoin}, Raft leader election on \texttt{node-1}, single-port \texttt{cmux} demultiplexing, and accurate \texttt{GetServers} output inside \texttt{docker compose run --rm client}.
-    \item \textbf{Client Routing and Follower Write Rejection:} Connected the client to a follower seed address (\texttt{node-2:8081}) using \texttt{proglog:///} mode and verified transparent \texttt{Produce} routing to the leader plus round-robin \texttt{Consume} across followers; also switched to direct mode on \texttt{127.0.0.1:8081} to confirm direct writes to followers fail with \texttt{node is not the leader}.
-    \item \textbf{Real-Time Streaming:} Opened \texttt{ConsumeStream} from offset~0 while appending records via \texttt{ProduceStream}, verifying immediate push delivery without polling.
-    \item \textbf{Leader Crash, Failover, and Restart Catch-Up:} Stopped the leader (\texttt{docker compose stop node-1}) mid-session, observed automatic re-election (~1s) between \texttt{node-2} and \texttt{node-3}, appended new offsets under 2/3 quorum, and restarted \texttt{node-1} (\texttt{docker compose start node-1}). Notably, manual fault-injection testing directly exposed two real concurrency/recovery bugs---duplicate FSM replay entries upon restart and a bootstrap-vs-Serf startup race---both of which were fixed and re-verified under the same manual test scenario.
-    \item \textbf{Security Rejections and Observability Verification:} Verified \texttt{PermissionDenied} when a \texttt{reader} client attempted \texttt{Produce}, verified TLS handshake rejection for \texttt{no-client-cert} and \texttt{insecure} profiles, and inspected generated JSON outputs in \texttt{server.log}, \texttt{metrics.log}, and \texttt{traces.log}.
+    \item \textbf{Cluster bootstrap and topology discovery:} Launching \texttt{node-1} (bootstrap), \texttt{node-2}, and \texttt{node-3}; verifying Serf gossip events, Raft Leader election, single-port \texttt{cmux} demultiplexing, and accurate \texttt{GetServers} output from the client.
+    \item \textbf{Client routing and write rejection on followers:} Connecting the client to a Follower (\texttt{node-2:8081}) in \texttt{proglog:///} mode with transparent write routing to the Leader and \emph{round-robin} reads across Followers; verifying in direct mode that writes sent straight to a Follower are rejected with \texttt{node is not the leader}.
+    \item \textbf{Real-time streaming:} Opening a continuous read stream (\texttt{ConsumeStream}) while sending new records via \texttt{ProduceStream}, verifying immediate delivery without polling.
+    \item \textbf{Leader crash, failover, and restart catch-up:} Stopping the Leader (\texttt{docker compose stop node-1}) mid-session, observing automatic re-election ($\sim$1s) of a new Leader, writing new records under 2/3 quorum, and restarting \texttt{node-1} (\texttt{docker compose start node-1}). This test uncovered and helped resolve two real recovery and concurrency bugs (duplicate offsets during FSM replay on restart and an initial \emph{race condition} between bootstrap and Serf), both subsequently re-verified in the same scenario.
+    \item \textbf{Security and observability:} Verifying \texttt{PermissionDenied} rejection for the \texttt{reader} profile on writes, TLS handshake blocking for the \texttt{no-client-cert} and \texttt{insecure} profiles, and inspecting the JSON files written to \texttt{server.log}, \texttt{metrics.log}, and \texttt{traces.log}.
 \end{enumerate}
 
-\paragraph{Why These Tests Were Manual}
+\paragraph{Rationale for manual validation}
 
-Evaluating the interactive terminal UI ergonomics (\texttt{charmbracelet/huh}), error-message clarity, real-time streaming responsiveness, and operator-driven container lifecycle actions (\texttt{docker compose stop}/\texttt{start} with persistent volumes across network bridges) relies on human observation in a production-like environment and complements the automated Go test suite cleanly.
+Evaluating the ergonomics of the terminal menu interface, clarity of error messages, perceived responsiveness of live streaming, and Docker container stop/start workflows with persistent volumes requires direct observation and complements the automated test suite.
 
 \section{Deployment}\label{deployment}
 
-This section explains how to provision the required tooling, build the system from scratch, configure runtime environment variables, and run the cluster either natively or via Docker Compose.
+This section describes the required tools, building the project from scratch, and deploying the multi-node cluster via Docker Compose.
 
 \subsection{Prerequisites and Environment Setup}\label{deploy-prerequisites}
 
 \begin{itemize}
     \item \textbf{Go:} Required to compile the codebase locally and run the interactive CLI (\texttt{go run .}).
-    \item \textbf{Make and CFSSL (\texttt{cfssl}, \texttt{cfssljson}):} Required to execute the \texttt{Makefile} certificate-generation target (\texttt{make gencert}) and initialize the local PKI.
-    \item \textbf{Protocol Buffers (\texttt{protoc}, \texttt{protoc-gen-go}, \texttt{protoc-gen-go-grpc}):} Optional; only needed when modifying \texttt{api/v1/log.proto} and regenerating Go stubs (\texttt{make compile}).
-    \item \textbf{Docker Engine and Docker Compose (v2):} Required for containerized multi-node deployment (\texttt{docker compose up}).
+    \item \textbf{Make and CFSSL (\texttt{cfssl}, \texttt{cfssljson}):} Required to generate the private CA and cluster TLS certificates (\texttt{make gencert}).
+    \item \textbf{Protocol Buffers (\texttt{protoc}, \texttt{protoc-gen-go}, \texttt{protoc-gen-go-grpc}):} Optional; needed only when modifying \texttt{api/v1/log.proto} and regenerating stubs (\texttt{make compile}).
+    \item \textbf{Docker Engine and Docker Compose (v2):} Required to run the containerized multi-node cluster (\texttt{docker compose up}).
 \end{itemize}
 
 \subsection{Installation and Build from Scratch}\label{deploy-build}
@@ -390,77 +941,61 @@ cd GolangDistributedSystem
 make gencert
 \end{lstlisting}
 
-    \textbf{Expected outcome:} Eight \texttt{.pem} files (\texttt{ca}, \texttt{server}, \texttt{root-client}, and \texttt{reader-client} public certificates and private keys) are written to \texttt{security/certs/}, with Subject Alternative Names covering \texttt{localhost}, \texttt{127.0.0.1}, \texttt{node-1}, \texttt{node-2}, and \texttt{node-3}.
+    \textbf{Expected result:} Certificate and key \texttt{.pem} files are created in \texttt{security/certs/}, valid for both local addresses (\texttt{localhost}, \texttt{127.0.0.1}) and Docker cluster hostnames (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}).
 
-    \item (Optional) Recompile the Protocol Buffers definitions and verify the local Go build:
+    \item (Optional) Recompile the Protocol Buffers schema and verify local compilation:
 
 \begin{lstlisting}[language=bash]
 make compile
 go build ./...
 \end{lstlisting}
 
-    \textbf{Expected outcome:} Clean compilation with exit code 0 and zero compiler errors.
+    \textbf{Expected result:} Clean compilation with exit code 0 and zero errors.
 \end{enumerate}
 
-\subsection{Environment Variables and Headless Mode}\label{deploy-env}
-
-The single application binary (\texttt{main.go}) supports two execution modes automatically: if \texttt{NODE\_NAME} is unset, it launches the interactive terminal UI (\texttt{cli.Run()}); if \texttt{NODE\_NAME} is set, it launches a headless cluster node (\texttt{cli.RunNodeFromEnv()}). The supported environment variables are:
+\subsection{Containerization and Docker Compose}\label{deploy-docker}
 
 \begin{itemize}
-    \item \texttt{NODE\_NAME} \emph{(required in headless mode)}: Unique node identifier in Serf and Raft (e.g., \texttt{node-1}).
-    \item \texttt{BIND\_ADDR} \emph{(default \texttt{127.0.0.1:8400})}: Gossip bind address and port (e.g., \texttt{node-1:8400} inside Docker).
-    \item \texttt{RPC\_PORT} \emph{(default \texttt{8080})}: Shared TCP port multiplexed via \texttt{cmux} for both gRPC and Raft traffic.
-    \item \texttt{START\_JOIN\_ADDRS} \emph{(default empty)}: Comma-separated gossip seed addresses to join at startup.
-    \item \texttt{BOOTSTRAP} \emph{(default \texttt{false})}: Set to \texttt{true} only on the initial node bootstrapping a new Raft cluster.
-    \item \texttt{DATA\_DIR} \emph{(default \texttt{data/<NODE\_NAME>})}: Base directory storing \texttt{log/} and \texttt{raft/}.
-    \item \texttt{OBSERVABILITY\_DIR} \emph{(default \texttt{observability/output/<NODE\_NAME>})}: Output directory for \texttt{server.log}, \texttt{metrics.log}, and \texttt{traces.log}.
-    \item \texttt{CERTS\_DIR} \emph{(default \texttt{security/certs})}: Override path for X.509 \texttt{.pem} certificates.
-    \item \texttt{SECURITY\_CONFIG\_DIR} \emph{(default \texttt{security/config})}: Override path for Casbin ACL model and policy CSV files.
-\end{itemize}
+    \item \textbf{Multi-stage \texttt{Dockerfile}:} Stage~1 compiles a static Go binary inside an Alpine builder image while caching dependencies separately from source files; Stage~2 copies only the final binary into a minimal \texttt{alpine:3.21} image, keeping the image lightweight and excluding local data and certificates from the build context via \texttt{.dockerignore}.
 
-\subsection{Containerization and Docker Compose Engineering}\label{deploy-docker}
-
-\begin{itemize}
-    \item \textbf{Multi-Stage \texttt{Dockerfile}:} Stage~1 compiles a statically linked binary (\texttt{CGO\_ENABLED=0}) inside an Alpine-based Go builder image, caching \texttt{go.mod} and \texttt{go.sum} downloads separately from source files. Stage~2 copies only the compiled \texttt{/usr/local/bin/proglog} binary into a minimal \texttt{alpine:3.21} base image, minimizing container size and attack surface. A \texttt{.dockerignore} file excludes \texttt{.git}, \texttt{data/}, \texttt{observability/output/}, \texttt{security/certs/}, and documentation files from the build context.
-
-    \item \textbf{Cluster Orchestration (\texttt{docker-compose.yml}):} Defines three node services (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}) attached to an isolated Docker bridge network:
+    \item \textbf{Cluster orchestration (\texttt{docker-compose.yml}):} Defines three nodes (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}) on a dedicated Docker bridge network, started automatically in \emph{headless} mode via environment configuration:
     \begin{itemize}
-        \item \texttt{node-1} starts with \texttt{BOOTSTRAP=true} on \texttt{node-1:8400} (gossip) and port \texttt{8080} (multiplexed gRPC/Raft).
-        \item \texttt{node-2} (\texttt{:8081}/\texttt{:8401}) and \texttt{node-3} (\texttt{:8082}/\texttt{:8402}) declare \texttt{depends\_on: [node-1]}, \texttt{START\_JOIN\_ADDRS=node-1:8400}, \texttt{BOOTSTRAP=false}, and \texttt{restart: on-failure} so that if a follower joins while \texttt{node-1} is still completing its $\sim$1-second bootstrap election, Docker restarts it cleanly.
-        \item Each node mounts \texttt{./security/certs} and \texttt{./security/config} read-only (\texttt{:ro}), persists its Raft and commit log directories in an isolated named volume (\texttt{node1-data}, \texttt{node2-data}, \texttt{node3-data}), and writes telemetry logs to \texttt{./observability/output/} on the host.
-        \item An interactive \texttt{client} service is defined under \texttt{profiles: ["tools"]} with \texttt{stdin\_open: true} and \texttt{tty: true}: it stays dormant during \texttt{docker compose up}, and can be launched on demand inside the Docker network to resolve internal container hostnames (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}).
+        \item \texttt{node-1} performs the initial Raft cluster bootstrap (multiplexed gRPC/Raft port \texttt{8080} and gossip port \texttt{8400});
+        \item \texttt{node-2} (\texttt{:8081}/\texttt{:8401}) and \texttt{node-3} (\texttt{:8082}/\texttt{:8402}) join \texttt{node-1:8400} with a \texttt{restart: on-failure} policy to handle brief initial election timing cleanly;
+        \item each node mounts certificates and ACL policies read-only, persists its log and Raft state in a dedicated Docker volume (\texttt{node1-data}, \texttt{node2-data}, \texttt{node3-data}), and writes observability files to \texttt{./observability/output/};
+        \item an on-demand interactive \texttt{client} service (\texttt{tools} profile) allows launching the CLI directly inside the Docker network to resolve internal node hostnames.
     \end{itemize}
 \end{itemize}
 
 \section{User Guide}\label{user-guide}
 
-The system can be operated either natively across local terminals using the interactive menu-driven CLI (\texttt{go run .}) or against the containerized 3-node cluster via Docker Compose.
+The system can be used either natively across local terminals via the interactive menu CLI (\texttt{go run .}) or against the containerized 3-node cluster through Docker Compose.
 
-\subsection{Operating Locally with the Interactive CLI}\label{guide-cli}
+\subsection{Local Usage with the Interactive CLI}\label{guide-cli}
 
 \begin{enumerate}
-    \item \textbf{Start a local 3-node cluster (3 terminals):} Run \texttt{go run .} in three separate terminals. In each terminal, select \emph{Avvia Nodo Cluster (NodeManager: Raft + cmux + gRPC + Serf)} and choose presets \texttt{node-1} (Bootstrap Leader on \texttt{:8080} / Serf \texttt{:8400}), \texttt{node-2} (\texttt{:8081} / \texttt{:8401}), and \texttt{node-3} (\texttt{:8082} / \texttt{:8402})---or \emph{Personalizzata...} for custom values.
+    \item \textbf{Start a local 3-node cluster (3 terminals):} Run \texttt{go run .} in three separate terminals. In each, select \emph{Avvia Nodo Cluster (NodeManager: Raft + cmux + gRPC + Serf)} and pick the presets \texttt{node-1} (Bootstrap Leader on \texttt{:8080} / Serf \texttt{:8400}), \texttt{node-2} (\texttt{:8081} / \texttt{:8401}), and \texttt{node-3} (\texttt{:8082} / \texttt{:8402}), or \emph{Personalizzata...} for custom values.
 
-    \textbf{Expected outcome:} Each node prints a startup banner reporting its multiplexed gRPC+Raft address, gossip bind address, data/observability directories, and known Serf members, then runs cleanly until \texttt{Ctrl+C} triggers shutdown. (A standalone single-node gRPC server without Raft/Serf is also selectable from the main menu.)
+    \textbf{Expected result:} Each node prints a startup banner showing the multiplexed gRPC+Raft address, gossip bind address, data/observability directories, and known Serf members, then runs until \texttt{Ctrl+C} triggers graceful shutdown. (A standalone single-node gRPC server without Raft/Serf is also available from the main menu.)
 
     \item \textbf{Connect the interactive client (4th terminal):} Run \texttt{go run .}, select \emph{Avvia Client interattivo}, and configure:
     \begin{itemize}
-        \item \emph{Connection mode:} Choose \emph{Cluster automatico (\texttt{proglog:///})} for dynamic discovery and Leader/Follower routing, or \emph{Nodo singolo diretto} to target one specific node directly (e.g., to verify follower write rejections).
-        \item \emph{Target address:} Enter any cluster node address (e.g., \texttt{127.0.0.1:8081}, even a follower).
-        \item \emph{Security profile:} Select \texttt{root} (mTLS read/write), \texttt{reader} (mTLS read-only), \texttt{no-client-cert} (1-way TLS testing mTLS rejection), or \texttt{insecure} (plaintext testing TLS rejection).
+        \item \emph{Connection mode:} choose \emph{Cluster automatico (\texttt{proglog:///})} for dynamic discovery and Leader/Follower routing, or \emph{Nodo singolo diretto} to target a specific node directly (e.g., to test write rejection on followers).
+        \item \emph{Target address:} enter the address of any node in the cluster (e.g., \texttt{127.0.0.1:8081}, even a follower).
+        \item \emph{Security profile:} choose \texttt{root} (mTLS read/write), \texttt{reader} (mTLS read-only), \texttt{no-client-cert} (1-way TLS to test mTLS rejection), or \texttt{insecure} (plaintext to test TLS rejection).
     \end{itemize}
 
-    \item \textbf{Execute operations:} From the client operations menu:
+    \item \textbf{Run operations:} From the client operations menu:
     \begin{itemize}
         \item \texttt{GetServers}: lists all Raft cluster members with ID, RPC address, and \texttt{LEADER}/\texttt{Follower} role.
-        \item \texttt{Produce}: appends a message; routed automatically to the leader in cluster mode and prints \texttt{[OK] Scritto con successo -> offset=0}.
-        \item \texttt{Consume}: reads a record by offset; routed round-robin across followers and prints \texttt{[OK] Letto -> offset=0 | value="..."}.
-        \item \texttt{ProduceStream} / \texttt{ConsumeStream}: opens continuous interactive write or real-time read streams (exit via \texttt{exit} or \texttt{Ctrl+C}).
+        \item \texttt{Produce}: appends a message; automatically routed to the leader in cluster mode and prints \texttt{[OK] Scritto con successo -> offset=0}.
+        \item \texttt{Consume}: reads a record by offset; routed in \emph{round-robin} across followers and prints \texttt{[OK] Letto -> offset=0 | value="..."}.
+        \item \texttt{ProduceStream} / \texttt{ConsumeStream}: opens continuous interactive write or real-time read streams (exit with \texttt{exit} or \texttt{Ctrl+C}).
         \item \emph{Cambia utente / indirizzo}: switches security profile or target address without restarting the client.
     \end{itemize}
 \end{enumerate}
 
-\subsection{Operating the Containerized Cluster (Docker Compose)}\label{guide-docker}
+\subsection{Containerized Cluster Usage (Docker Compose)}\label{guide-docker}
 
 \begin{enumerate}
     \item \textbf{Start the 3-node cluster:}
@@ -469,35 +1004,49 @@ The system can be operated either natively across local terminals using the inte
 docker compose up --build -d
 \end{lstlisting}
 
-    \textbf{Expected outcome:} Docker builds the multi-stage image and starts \texttt{proglog-node-1}, \texttt{proglog-node-2}, and \texttt{proglog-node-3} in the background. Inspecting \texttt{docker compose logs -f node-1} confirms leader election (\texttt{entering leader state}) and peer replication initialization.
+    \textbf{Expected result:} Docker builds the multi-stage image and starts \texttt{proglog-node-1}, \texttt{proglog-node-2}, and \texttt{proglog-node-3} in the background. Inspecting \texttt{docker compose logs -f node-1} confirms leader election (\texttt{entering leader state}) and replication startup toward peers.
 
-    \item \textbf{Launch the interactive client inside the Docker network:}
+    \item \textbf{Start the interactive client inside the Docker network:}
 
 \begin{lstlisting}[language=bash]
 docker compose run --rm client
 \end{lstlisting}
 
-    The \texttt{--rm} flag removes the ephemeral client container automatically upon exit. Running inside the Docker network allows the client to resolve internal DNS names (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}), whereas a host-side \texttt{go run .} client can only use direct mode against \texttt{127.0.0.1:8080--8082}. Choose \emph{Avvia Client interattivo} $\rightarrow$ \emph{Cluster automatico (\texttt{proglog:///})} $\rightarrow$ \texttt{node-2:8081} $\rightarrow$ \texttt{root}, then test \texttt{GetServers}, \texttt{Produce}, and \texttt{Consume}.
+    The \texttt{--rm} flag automatically removes the temporary client container on exit. Running the client inside the Docker network allows it to resolve internal DNS names (\texttt{node-1}, \texttt{node-2}, \texttt{node-3}), whereas a host \texttt{go run .} client can only use direct mode against \texttt{127.0.0.1:8080--8082}. Select \emph{Avvia Client interattivo} $\rightarrow$ \emph{Cluster automatico (\texttt{proglog:///})} $\rightarrow$ \texttt{node-2:8081} $\rightarrow$ \texttt{root}, then try \texttt{GetServers}, \texttt{Produce}, and \texttt{Consume}.
 
-    \item \textbf{Simulate leader crash and automatic recovery:}
+    \item \textbf{Simulate a leader crash and automatic recovery:}
 
 \begin{lstlisting}[language=bash]
 docker compose stop node-1
 docker compose logs -f node-2
 \end{lstlisting}
 
-    \textbf{Expected outcome:} Within $\sim$1~second, one of the two surviving followers (\texttt{node-2} or \texttt{node-3}) wins election and assumes leadership; new writes commit with 2/3 quorum. Restarting \texttt{node-1} with \texttt{docker compose start node-1} rejoins it as a follower that automatically catches up on missed records without duplicates.
+    \textbf{Expected result:} Within $\sim$1 second, one of the two surviving followers (\texttt{node-2} or \texttt{node-3}) wins the election and assumes leadership; new writes commit under 2/3 quorum. Restarting \texttt{node-1} via \texttt{docker compose start node-1} makes it rejoin as a follower that automatically catches up on missed records without duplicates.
 
-    \item \textbf{Inspect observability outputs and tear down:} Host-mounted logs, metrics, and traces are accessible under \texttt{observability/output/node-\{1,2,3\}/}. Stop the cluster with \texttt{docker compose down} (adding \texttt{-v} wipes persistent Raft and commit log volumes).
+    \item \textbf{Inspect observability outputs and stop the cluster:} Host-mounted logs, metrics, and traces are accessible under \texttt{observability/output/node-\{1,2,3\}/}. Stop the cluster with \texttt{docker compose down} (adding \texttt{-v} also removes persistent Raft and commit log volumes).
 \end{enumerate}
 
 \section{Self-evaluation}\label{self-evaluation}
 
-Work in progress.
+Developing this project proved particularly educational: following the incremental progression proposed by Travis Jeffery~\cite{jeffery2021distributed} made it possible to see concretely how a real distributed system is built and structured, starting from a simple binary log on disk up to encrypted RPC communication, decentralized discovery, replicated consensus, client-side load balancing, and containerized deployment.
+
+One of the most valuable aspects was experiencing firsthand the direct link between the course's theoretical concepts (quorum, CAP trade-off, strong write consistency versus eventual read consistency, automatic failover) and the practical issues that surface at runtime. In particular, modernizing libraries and APIs from the book (dating back to 2021) to the current Go stack and diagnosing real bugs encountered during Docker testing (such as duplicate offsets during Finite-State Machine replay after restart and the \emph{race condition} between Raft bootstrap and Serf gossip) required a genuine understanding of the system's internal mechanics.
+
+From a critical standpoint, the prototype satisfies every goal set for a fault-tolerant local cluster, while remaining intended as an educational and infrastructural foundation: write throughput is naturally bounded by the single consensus Leader, the current deployment targets a single host via Docker Compose, and interaction currently goes through the included CLI rather than an external client application.
 
 \section{Future works}\label{future-works}
 
-Work in progress.
+Building on the implemented architecture, several natural extensions would bring the system closer to a production environment:
+
+\begin{itemize}
+    \item \textbf{Kubernetes Orchestration:} Moving the cluster from Docker Compose to Kubernetes using \texttt{StatefulSet}, managed persistent volumes, health checks (\emph{liveness}/\emph{readiness probes}), and internal DNS-based discovery to support scaling and failover across multiple physical hosts.
+
+    \item \textbf{Horizontal Partitioning (\emph{Sharding} / Multiple Topics):} Overcoming the single-Leader write bottleneck by splitting the log into multiple independent partitions (each managed by its own Raft consensus group with its own Leader), similarly to Apache Kafka~\cite{kreps2011kafka}, to scale write workloads horizontally as well.
+
+    \item \textbf{Full Observability Pipeline and Certificate Rotation:} Exporting OpenTelemetry metrics and traces to dedicated backends (such as Prometheus, Grafana, and Jaeger) instead of local JSON files, and introducing automatic rotation of short-lived mTLS certificates.
+
+    \item \textbf{Automated Network Partition Testing:} Complementing the current container stop/start tests with controlled latency and network partition injection tools (such as \texttt{tc/netem} or network proxies) to verify the cluster's CP behavior automatically under asymmetric partitions.
+\end{itemize}
 
 \bibliographystyle{plain}
 \bibliography{references}
